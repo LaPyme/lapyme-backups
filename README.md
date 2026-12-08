@@ -30,7 +30,8 @@ cleanup.
   dump of each month, and applies count-based retention. Its `keepalive` job
   re-enables all three scheduled workflows every day: GitHub disables schedules
   in a public repository after 60 days without commits, which stopped every
-  backup between 2026-09-19 and 2026-10-24.
+  backup between 2026-09-19 and 2026-10-24. Set `skip_retention` when manually
+  creating a backup for a restore test without expiring any existing copies.
 - `.github/workflows/storage.yml` incrementally backs up the `documents`,
   `imports`, and `public_assets` buckets. Source listings use the S3 listing's
   LastModified and skip content types, so rclone does not send one HEAD request
@@ -38,8 +39,10 @@ cleanup.
 - `.github/workflows/restore-check.yml` fails when the newest daily dump is
   older than 36 hours, downloads it, verifies its SHA-256 checksum, restores it
   into the matching Supabase Postgres image, and checks that the application
-  schema is present and non-empty. A failed restore lists every failing schema
-  object; row values are never printed.
+  schema is present and non-empty. Set `backup_key` on a manual run to check the
+  exact daily dump by filename, including an older dump. The check logs the
+  filename after it verifies the checksum. A failed restore lists failing schema
+  objects. The workflow does not print row values.
   Roles are cluster-wide and not in the dump, so before restoring it creates,
   without login rights, every role the dump's policies name that the image
   lacks (today `support_storage_readonly`). A real restore needs the same roles
