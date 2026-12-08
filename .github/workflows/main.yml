@@ -5,6 +5,11 @@ on:
     # 03:00 Argentina (UTC-3), once per day.
     - cron: "0 6 * * *"
   workflow_dispatch:
+    inputs:
+      skip_retention:
+        description: Create a backup without expiring older copies
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -18,8 +23,8 @@ env:
   MONTHLY_BACKUP_PREFIX: db/monthly
   DAILY_RETAIN_COUNT: "35"
   MONTHLY_RETAIN_COUNT: "12"
-  # Pin the multi-platform manifest behind postgres:17. Update deliberately.
-  POSTGRES_IMAGE: postgres:17@sha256:a426e44bac0b759c95894d68e1a0ac03ecc20b619f498a91aae373bf06d8508d
+  # Pin the pg_dump client to the production Postgres minor release.
+  POSTGRES_IMAGE: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
 
 jobs:
   keepalive:
@@ -152,6 +157,7 @@ jobs:
           }
 
           upload_artifacts "$DAILY_BACKUP_PREFIX"
+          echo "Daily database backup uploaded: $BACKUP_FILE"
 
           # Preserve the first successful backup in each UTC month. Checking
           # every day tolerates a delayed, failed, or partially uploaded run.
@@ -180,6 +186,7 @@ jobs:
           fi
 
       - name: Apply database backup retention
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_retention }}
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}

@@ -5,6 +5,11 @@ on:
     # Exercise a real restore monthly, after the first monthly archive exists.
     - cron: "0 9 8 * *"
   workflow_dispatch:
+    inputs:
+      backup_key:
+        description: Daily backup filename to restore (defaults to the newest)
+        type: string
+        required: false
 
 permissions:
   contents: read
@@ -15,8 +20,8 @@ concurrency:
 
 env:
   DAILY_BACKUP_PREFIX: db/daily
-  # Match the production Supabase Postgres build and pin its manifest digest.
-  RESTORE_IMAGE: supabase/postgres:17.4.1.043@sha256:3ef8870ab7f49fd9e67e4c1334fb4fec580b3c72ae7dbf3c3a19126ffaf2b033
+  # Match the production Postgres minor release in a pinned Supabase image.
+  RESTORE_IMAGE: supabase/postgres:17.12.0.006@sha256:1fe65f6411963e7aee04b9bbf4dbec784879cf179e447ca54b040454bb01e6a7
 
 jobs:
   restore:
@@ -55,8 +60,9 @@ jobs:
               print(f"::add-mask::{parsed.hostname}")
           PY
 
-      - name: Download and verify the newest daily backup
+      - name: Download and verify a daily backup
         env:
+          REQUESTED_BACKUP_KEY: ${{ inputs.backup_key }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
@@ -64,29 +70,38 @@ jobs:
         run: |
           set -euo pipefail
 
-          mapfile -t dump_keys < <(
-            aws s3 ls "s3://${R2_BUCKET}/${DAILY_BACKUP_PREFIX}/" \
-              --endpoint-url "$R2_ENDPOINT" |
-              awk '$4 ~ /^backup_[0-9]{8}T[0-9]{6}Z\.dump$/ {print $4}' |
-              sort
-          )
-          if [ "${#dump_keys[@]}" -eq 0 ]; then
-            echo "::error::No daily database backup is available for restore testing."
-            exit 1
+          backup_key="$REQUESTED_BACKUP_KEY"
+          if [ -n "$backup_key" ]; then
+            if [[ ! "$backup_key" =~ ^backup_[0-9]{8}T[0-9]{6}Z\.dump$ ]]; then
+              echo "::error::Expected a daily backup filename such as backup_YYYYMMDDTHHMMSSZ.dump."
+              exit 1
+            fi
+          else
+            mapfile -t dump_keys < <(
+              aws s3 ls "s3://${R2_BUCKET}/${DAILY_BACKUP_PREFIX}/" \
+                --endpoint-url "$R2_ENDPOINT" |
+                awk '$4 ~ /^backup_[0-9]{8}T[0-9]{6}Z\.dump$/ {print $4}' |
+                sort
+            )
+            if [ "${#dump_keys[@]}" -eq 0 ]; then
+              echo "::error::No daily database backup is available for restore testing."
+              exit 1
+            fi
+
+            newest_index=$((${#dump_keys[@]} - 1))
+            backup_key="${dump_keys[$newest_index]}"
+
+            # A restorable but stale dump still means the daily backup stopped.
+            backup_stamp="${backup_key#backup_}"
+            backup_stamp="${backup_stamp%Z.dump}"
+            backup_epoch="$(date -u -d "${backup_stamp:0:8} ${backup_stamp:9:2}:${backup_stamp:11:2}:${backup_stamp:13:2}" +%s)"
+            backup_age_hours=$(( ($(date -u +%s) - backup_epoch) / 3600 ))
+            if [ "$backup_age_hours" -gt 36 ]; then
+              echo "::error::The newest daily database backup is ${backup_age_hours} hours old."
+              exit 1
+            fi
           fi
 
-          newest_index=$((${#dump_keys[@]} - 1))
-          backup_key="${dump_keys[$newest_index]}"
-
-          # A restorable but stale dump still means the daily backup stopped.
-          backup_stamp="${backup_key#backup_}"
-          backup_stamp="${backup_stamp%Z.dump}"
-          backup_epoch="$(date -u -d "${backup_stamp:0:8} ${backup_stamp:9:2}:${backup_stamp:11:2}:${backup_stamp:13:2}" +%s)"
-          backup_age_hours=$(( ($(date -u +%s) - backup_epoch) / 3600 ))
-          if [ "$backup_age_hours" -gt 36 ]; then
-            echo "::error::The newest daily database backup is ${backup_age_hours} hours old."
-            exit 1
-          fi
           backup_path="${RUNNER_TEMP}/backup.dump"
           checksum_path="${RUNNER_TEMP}/backup.dump.sha256"
 
@@ -111,7 +126,7 @@ jobs:
           fi
 
           echo "RESTORE_BACKUP_PATH=$backup_path" >> "$GITHUB_ENV"
-          echo "Database backup checksum verified."
+          echo "Database backup checksum verified: $backup_key"
 
       - name: Restore into disposable Supabase Postgres
         run: |
