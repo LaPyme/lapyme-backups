@@ -20,6 +20,9 @@ concurrency:
 
 env:
   DAILY_BACKUP_PREFIX: db/daily
+  # R2 rejects AWS region names such as us-west-2. Without an explicit region,
+  # the AWS CLI can pick one up from the runner, so always sign for "auto".
+  AWS_REGION: auto
   # Match the production Postgres minor release in a pinned Supabase image.
   RESTORE_IMAGE: supabase/postgres:17.12.0.006@sha256:1fe65f6411963e7aee04b9bbf4dbec784879cf179e447ca54b040454bb01e6a7
 
