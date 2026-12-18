@@ -23,6 +23,9 @@ env:
   MONTHLY_BACKUP_PREFIX: db/monthly
   DAILY_RETAIN_COUNT: "35"
   MONTHLY_RETAIN_COUNT: "12"
+  # R2 rejects AWS region names such as us-west-2. Without an explicit region,
+  # the AWS CLI can pick one up from the runner, so always sign for "auto".
+  AWS_REGION: auto
   # Pin the pg_dump client to the production Postgres minor release.
   POSTGRES_IMAGE: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
 
