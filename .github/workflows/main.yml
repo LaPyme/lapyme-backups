@@ -143,20 +143,41 @@ jobs:
         run: |
           set -euo pipefail
 
+          # R2 sometimes rejects a finished multipart upload (InvalidPart), which
+          # the AWS CLI does not retry. The dump is still on disk, so upload it
+          # again. Retry each file alone: bucket locks refuse to overwrite one
+          # that is already stored.
+          upload_file() {
+            local file="$1"
+            local prefix="$2"
+            local max_attempts=4
+            local attempt
+
+            for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+              if aws s3 cp \
+                "$file" \
+                "s3://${R2_BUCKET}/${prefix}/${file}" \
+                --endpoint-url "$R2_ENDPOINT" \
+                --only-show-errors
+              then
+                return 0
+              fi
+
+              if ((attempt < max_attempts)); then
+                echo "::warning::Upload attempt ${attempt} of ${max_attempts} failed for ${prefix}/${file}; retrying."
+                sleep $((attempt * 30))
+              fi
+            done
+
+            echo "::error::Upload failed after ${max_attempts} attempts for ${prefix}/${file}."
+            return 1
+          }
+
           upload_artifacts() {
             local prefix="$1"
 
-            aws s3 cp \
-              "$BACKUP_FILE" \
-              "s3://${R2_BUCKET}/${prefix}/${BACKUP_FILE}" \
-              --endpoint-url "$R2_ENDPOINT" \
-              --only-show-errors
-
-            aws s3 cp \
-              "$CHECKSUM_FILE" \
-              "s3://${R2_BUCKET}/${prefix}/${CHECKSUM_FILE}" \
-              --endpoint-url "$R2_ENDPOINT" \
-              --only-show-errors
+            upload_file "$BACKUP_FILE" "$prefix"
+            upload_file "$CHECKSUM_FILE" "$prefix"
           }
 
           upload_artifacts "$DAILY_BACKUP_PREFIX"
