@@ -26,8 +26,9 @@ cleanup.
 ## Workflows
 
 - `.github/workflows/main.yml` creates the daily logical PostgreSQL dump,
-  validates the custom archive, uploads it to R2, preserves the first successful
-  dump of each month, and applies count-based retention. Its `keepalive` job
+  validates the custom archive, uploads it to R2 with up to four attempts per
+  file, preserves the first successful dump of each month, and applies
+  count-based retention. Its `keepalive` job
   re-enables all three scheduled workflows every day: GitHub disables schedules
   in a public repository after 60 days without commits, which stopped every
   backup between 2026-09-19 and 2026-10-24. Set `skip_retention` when manually
