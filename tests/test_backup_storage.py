@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
+import hashlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import sys
+import tempfile
 import unittest
+from collections.abc import Callable
 from pathlib import Path
 from unittest import mock
 
@@ -21,10 +26,25 @@ sys.modules[SPEC.name] = backup_storage
 SPEC.loader.exec_module(backup_storage)
 
 
+SUPABASE = backup_storage.Provider(
+    "Supabase", "supabase", {"documents": "documents", "imports": "imports"}
+)
+S3 = backup_storage.Provider(
+    "S3", "aws", {"documents": "s3-documents", "imports": "s3-imports"}
+)
+BUCKETS = (
+    "documents",
+    "imports",
+    "import-uploads",
+    "public_assets",
+    "agip-padron-archives",
+)
+
+
 def settings() -> backup_storage.Settings:
     return backup_storage.Settings(
         rclone="rclone",
-        source_remote="supabase",
+        providers=(SUPABASE,),
         destination_remote="r2",
         destination_bucket="private-bucket",
         destination_prefix="storage/v1",
@@ -48,7 +68,7 @@ def source_item(path: str, md5: str, size: int = 10) -> dict[str, object]:
         "Size": size,
         "ModTime": "2026-07-18T12:00:00Z",
         "MimeType": "application/pdf",
-        "Hashes": {"MD5": md5},
+        "Hashes": {"md5": md5},
     }
 
 
@@ -64,6 +84,12 @@ def manifest_item(path: str, md5: str, key: str, size: int = 10) -> dict[str, ob
 
 
 class BackupStorageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # These tests fake rclone. TwoProviderTests covers the check itself.
+        verify = mock.patch.object(backup_storage, "verify_backup")
+        verify.start()
+        self.addCleanup(verify.stop)
+
     def test_valid_backup_key_accepts_only_hashed_private_keys(self) -> None:
         config = settings()
         valid = backup_key("documents", "ab")
@@ -169,6 +195,7 @@ class BackupStorageTests(unittest.TestCase):
 
         def back_up_batch(
             _settings: backup_storage.Settings,
+            _provider: backup_storage.Provider,
             _bucket: str,
             batch: list[dict[str, object]],
             _destination_objects: set[str],
@@ -204,7 +231,7 @@ class BackupStorageTests(unittest.TestCase):
             backup_storage.execute(config)
 
         self.assertEqual(
-            [len(call.args[2]) for call in changed.call_args_list],
+            [len(call.args[3]) for call in changed.call_args_list],
             [2, 2, 1],
         )
         self.assertEqual(
@@ -237,6 +264,7 @@ class BackupStorageTests(unittest.TestCase):
 
         def interrupt_second_batch(
             _settings: backup_storage.Settings,
+            _provider: backup_storage.Provider,
             _bucket: str,
             batch: list[dict[str, object]],
             _destination_objects: set[str],
@@ -290,6 +318,7 @@ class BackupStorageTests(unittest.TestCase):
 
         def back_up_remaining(
             _settings: backup_storage.Settings,
+            _provider: backup_storage.Provider,
             _bucket: str,
             batch: list[dict[str, object]],
             _destination_objects: set[str],
@@ -407,7 +436,7 @@ class BackupStorageTests(unittest.TestCase):
 
         listing_arguments = run.call_args_list[0].args[1]
         self.assertEqual(listing_arguments[0], "lsjson")
-        for flag in ("--fast-list", "--no-mimetype", "--use-server-modtime"):
+        for flag in ("--hash", "--fast-list", "--no-mimetype", "--use-server-modtime"):
             self.assertIn(flag, listing_arguments)
         entries = uploaded_manifest["buckets"]["documents"]["objects"]
         self.assertEqual(entries[0]["mime_type"], "application/pdf")
@@ -435,6 +464,7 @@ class BackupStorageTests(unittest.TestCase):
         environment = {
             "R2_BUCKET": "private-bucket",
             "RUNNER_TEMP": "/tmp",
+            "AWS_STORAGE_BUCKETS": "{}",
             "STORAGE_BUCKETS": "documents,$(unsafe)",
         }
         with mock.patch.dict(os.environ, environment, clear=True):
@@ -445,6 +475,9 @@ class BackupStorageTests(unittest.TestCase):
         environment = {
             "R2_BUCKET": "private-bucket",
             "RUNNER_TEMP": "/tmp",
+            "AWS_STORAGE_BUCKETS": json.dumps(
+                {name: f"s3-{index}" for index, name in enumerate(BUCKETS)}
+            ),
             "STORAGE_BATCH_SIZE": "0",
             "STORAGE_TRANSFERS": "32",
             "STORAGE_CHECKERS": "64",
@@ -466,6 +499,286 @@ class BackupStorageTests(unittest.TestCase):
                     backup_storage.validate_source_item(
                         source_item(unsafe_path, "hash")
                     )
+
+
+class FakeRclone:
+    """Keeps files in memory and answers the rclone commands that we use."""
+
+    def __init__(self, files: dict[str, dict[str, bytes]]) -> None:
+        # Remote and bucket, such as "aws:s3-documents", to its files.
+        self.files = files
+        self.unreadable: set[str] = set()
+        self.uploads: list[str] = []
+        self.downloads: list[str] = []
+        self.mod_time = "2026-12-23T12:00:00Z"
+        self.after_copy: Callable[[], None] = lambda: None
+
+    def find(self, location: str) -> tuple[str, str]:
+        root = next(name for name in self.files if f"{location}/".startswith(f"{name}/"))
+        return root, location.removeprefix(root).strip("/")
+
+    def item(self, path: str, content: bytes) -> dict[str, object]:
+        return {
+            "Path": path,
+            "Name": path.rsplit("/", 1)[-1],
+            "Size": len(content),
+            "ModTime": self.mod_time,
+            "Hashes": {"md5": hashlib.md5(content).hexdigest()},
+        }
+
+    def __call__(
+        self,
+        _settings: backup_storage.Settings,
+        arguments: list[str],
+        *,
+        allow_missing: bool = False,
+    ) -> bytes:
+        command, target = arguments[0], arguments[-1]
+        if command in ("lsjson", "lsf"):
+            root, prefix = self.find(target)
+            if root in self.unreadable:
+                raise backup_storage.BackupError("unreadable")
+            found = {
+                path.removeprefix(prefix).lstrip("/") or path.rsplit("/", 1)[-1]: content
+                for path, content in self.files[root].items()
+                if f"{path}/".startswith(f"{prefix}/" if prefix else "")
+            }
+            if command == "lsf":
+                return "\n".join(found).encode()
+            return json.dumps([self.item(*entry) for entry in found.items()]).encode()
+
+        source = arguments[-2]
+        if command == "copyto" and ":" in source:
+            root, path = self.find(source)
+            if path in self.files[root]:
+                Path(target).write_bytes(self.files[root][path])
+            elif not allow_missing:
+                raise backup_storage.BackupError("missing")
+        elif command == "copyto":
+            root, path = self.find(target)
+            self.files[root][path] = Path(source).read_bytes()
+        elif ":" in source:
+            root, _ = self.find(source)
+            names = Path(arguments[arguments.index("--files-from-raw") + 1])
+            for path in names.read_text().splitlines():
+                local = Path(target) / path
+                local.parent.mkdir(parents=True, exist_ok=True)
+                local.write_bytes(self.files[root][path])
+                self.downloads.append(path)
+        else:
+            root, prefix = self.find(target)
+            for local in sorted(Path(source).rglob("*")):
+                if local.is_file():
+                    key = f"{prefix}/{local.relative_to(source)}"
+                    self.uploads.append(key)
+                    self.files[root][key] = local.read_bytes()
+            self.after_copy()
+        return b""
+
+
+class TwoProviderTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.config = dataclasses.replace(
+            settings(),
+            providers=(SUPABASE, S3),
+            buckets=("documents", "imports"),
+            temp_dir=Path(directory.name),
+        )
+        self.supabase: dict[str, bytes] = {}
+        self.s3: dict[str, bytes] = {}
+        self.imports: dict[str, bytes] = {}
+        self.s3_imports: dict[str, bytes] = {}
+        self.r2: dict[str, bytes] = {}
+        self.rclone = FakeRclone(
+            {
+                "supabase:documents": self.supabase,
+                "supabase:imports": self.imports,
+                "aws:s3-documents": self.s3,
+                "aws:s3-imports": self.s3_imports,
+                "r2:private-bucket": self.r2,
+            }
+        )
+
+    def run_backup(self) -> str:
+        self.rclone.uploads.clear()
+        self.rclone.downloads.clear()
+        with (
+            mock.patch.object(backup_storage, "run_rclone", self.rclone),
+            contextlib.redirect_stdout(io.StringIO()) as stdout,
+        ):
+            backup_storage.execute(self.config)
+        return stdout.getvalue()
+
+    def restored(self, bucket: str) -> dict[str, bytes]:
+        with mock.patch.object(backup_storage, "run_rclone", self.rclone):
+            manifest = backup_storage.load_latest_manifest(self.config)
+        assert manifest is not None
+        self.assertTrue(manifest["complete"])
+        return {
+            entry["path"]: self.r2[entry["backup_key"]]
+            for entry in manifest["buckets"][bucket]["objects"]
+        }
+
+    def test_backs_up_both_providers_and_prefers_s3(self) -> None:
+        self.supabase.update({"org/old.pdf": b"old", "org/both.pdf": b"stale"})
+        self.s3.update({"org/new.pdf": b"new", "org/both.pdf": b"current"})
+
+        output = self.run_backup()
+
+        self.assertEqual(
+            self.restored("documents"),
+            {"org/old.pdf": b"old", "org/new.pdf": b"new", "org/both.pdf": b"current"},
+        )
+        self.assertNotIn(b"stale", self.r2.values())
+        for private in ("org/", "s3-documents"):
+            self.assertNotIn(private, output)
+            self.assertFalse([key for key in self.r2 if private in key])
+        # The empty bucket passes too.
+        for bucket in self.config.buckets:
+            self.assertIn(f"Storage backup verified: {bucket}.", output)
+
+    def test_does_not_copy_a_file_again_when_it_moves_to_s3(self) -> None:
+        self.supabase["org/file.pdf"] = b"same"
+        self.run_backup()
+        self.assertEqual(len(self.rclone.uploads), 1)
+
+        self.s3["org/file.pdf"] = b"same"
+        self.rclone.mod_time = "2026-12-24T12:00:00Z"
+        self.run_backup()
+        self.assertEqual(self.rclone.downloads, [])
+        self.assertEqual(self.rclone.uploads, [])
+
+        del self.supabase["org/file.pdf"]
+        self.run_backup()
+        self.assertEqual(self.rclone.uploads, [])
+        self.assertEqual(self.restored("documents"), {"org/file.pdf": b"same"})
+
+    def test_entries_without_an_md5_are_reused_by_date_and_gain_one(self) -> None:
+        # Every manifest written before the MD5 was read correctly.
+        source = source_item("org/file.pdf", "abc")
+        entry = manifest_item("org/file.pdf", "", backup_key("documents", "ab"))
+        self.assertTrue(backup_storage.is_unchanged(source, entry))
+        self.assertFalse(
+            backup_storage.is_unchanged({**source, "ModTime": "later"}, entry)
+        )
+        updated = backup_storage.create_manifest_entry(source, entry["backup_key"])
+        self.assertTrue(
+            backup_storage.is_unchanged({**source, "ModTime": "later"}, updated)
+        )
+
+    def test_skips_temporary_copies_in_their_bucket_only(self) -> None:
+        for files in (self.supabase, self.s3, self.imports, self.s3_imports):
+            files.update({"pending-uploads/a": b"a", "_storage-copy/b": b"b"})
+        self.run_backup()
+        self.assertEqual(set(self.restored("documents")), {"_storage-copy/b"})
+        self.assertEqual(set(self.restored("imports")), {"pending-uploads/a"})
+
+    def test_fails_when_either_provider_cannot_be_read(self) -> None:
+        for root in ("supabase:documents", "aws:s3-documents"):
+            with self.subTest(root=root):
+                self.rclone.unreadable = {root}
+                with self.assertRaises(backup_storage.BackupError):
+                    self.run_backup()
+
+    def test_fails_when_the_copy_in_r2_is_missing_or_corrupt(self) -> None:
+        def corrupt() -> None:
+            self.r2[self.rclone.uploads[-1]] = b"garbage"
+
+        def lose() -> None:
+            del self.r2[self.rclone.uploads[-1]]
+
+        for damage, files in itertools.product(
+            (corrupt, lose), (self.supabase, self.s3)
+        ):
+            with self.subTest(damage=damage.__name__, in_s3=files is self.s3):
+                self.r2.clear()
+                self.supabase.clear()
+                self.s3.clear()
+                files["org/file.pdf"] = b"content"
+                self.rclone.after_copy = damage
+                with self.assertRaises(backup_storage.BackupError):
+                    self.run_backup()
+
+    def verify(self, entry: dict[str, object]) -> None:
+        with mock.patch.object(backup_storage, "run_rclone", self.rclone):
+            backup_storage.verify_backup(self.config, S3, "documents", [entry])
+
+    def test_fails_when_the_copy_in_r2_differs_from_its_source(self) -> None:
+        # The listing reports the hash of the file that the provider has now, so
+        # the entry says that the wrong bytes in R2 came from this same file.
+        self.s3["org/file.pdf"] = b"right"
+        content_hash = hashlib.sha256(b"wrong").hexdigest()
+        key = f"storage/v1/objects/documents/aa/{'a' * 64}/{content_hash}"
+        self.r2[key] = b"wrong"
+        entry = manifest_item(
+            "org/file.pdf", hashlib.md5(b"right").hexdigest(), key, size=5
+        )
+        with self.assertRaisesRegex(backup_storage.BackupError, "differs"):
+            self.verify(entry)
+
+    def test_checks_another_file_when_one_changes_after_the_listing(self) -> None:
+        for change in ("replaced", "deleted"):
+            with self.subTest(change=change):
+                self.r2.clear()
+                self.s3.clear()
+                self.s3.update({"org/a.pdf": b"first", "org/b.pdf": b"stable"})
+
+                def change_source() -> None:
+                    if change == "replaced":
+                        self.s3["org/a.pdf"] = b"other"
+                    else:
+                        del self.s3["org/a.pdf"]
+
+                self.rclone.after_copy = change_source
+                with mock.patch.object(
+                    backup_storage.random, "sample", side_effect=lambda items, _: items
+                ):
+                    self.run_backup()
+
+    def test_goes_on_when_the_only_file_is_deleted_during_the_run(self) -> None:
+        self.s3["org/file.pdf"] = b"content"
+        self.imports["org/import.csv"] = b"import"
+        self.rclone.after_copy = self.s3.clear
+
+        output = self.run_backup()
+
+        self.assertIn("::warning::Every S3 file sampled in documents changed", output)
+        self.assertNotIn("org/", output)
+        self.assertEqual(self.restored("imports"), {"org/import.csv": b"import"})
+
+    def test_settings_require_an_s3_bucket_for_every_bucket(self) -> None:
+        names = {name: f"s3-{index}" for index, name in enumerate(BUCKETS)}
+        environment = {"R2_BUCKET": "private-bucket", "RUNNER_TEMP": "/tmp"}
+
+        with mock.patch.dict(
+            os.environ,
+            {**environment, "AWS_STORAGE_BUCKETS": json.dumps(names)},
+            clear=True,
+        ):
+            loaded = backup_storage.Settings.from_environment()
+        self.assertEqual(loaded.buckets, BUCKETS)
+        self.assertEqual(
+            [provider.location("documents", "a/b") for provider in loaded.providers],
+            ["supabase:documents/a/b", "aws:s3-0/a/b"],
+        )
+
+        for invalid in (
+            "",
+            "not json",
+            "[]",
+            json.dumps({**names, "documents": ""}),
+            json.dumps({**names, "documents": names["imports"]}),
+            json.dumps({"documents": "s3-0"}),
+        ):
+            with self.subTest(value=invalid), mock.patch.dict(
+                os.environ,
+                {**environment, "AWS_STORAGE_BUCKETS": invalid},
+                clear=True,
+            ):
+                with self.assertRaises(backup_storage.BackupError):
+                    backup_storage.Settings.from_environment()
 
 
 if __name__ == "__main__":

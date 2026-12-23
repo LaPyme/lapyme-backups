@@ -1,7 +1,7 @@
 # La Pyme Backups
 
 This public repository runs off-platform disaster-recovery backups for the La
-Pyme production database and Supabase Storage. Backup data and production
+Pyme production database and its files, in Supabase Storage and Amazon S3. Backup data and production
 configuration never belong in the repository or public workflow logs.
 
 Supabase Point-in-Time Recovery (PITR) is the primary short-window recovery
@@ -15,7 +15,7 @@ and a portable restore path outside the Supabase control plane.
 | --- | --- | --- | --- |
 | PostgreSQL | Daily at 03:00 Argentina | R2 `db/daily/` | Latest 35 dumps |
 | PostgreSQL monthly archive | First successful daily run each UTC month | R2 `db/monthly/` | Latest 12 dumps |
-| Supabase Storage | Daily after the database backup | R2 `storage/v1/` | Incremental, content-addressed, non-deleting |
+| Files in Supabase Storage and S3 | Daily after the database backup | R2 `storage/v1/` | Incremental, content-addressed, non-deleting |
 | Database restore check | Monthly | Disposable Supabase Postgres container | Full restore plus structural validation |
 
 The previous `db/4h/` prefix is intentionally not read or deleted by the new
@@ -34,9 +34,11 @@ cleanup.
   backup between 2026-09-19 and 2026-10-24. Set `skip_retention` when manually
   creating a backup for a restore test without expiring any existing copies.
 - `.github/workflows/storage.yml` incrementally backs up the `documents`,
-  `imports`, and `public_assets` buckets. Source listings use the S3 listing's
-  LastModified and skip content types, so rclone does not send one HEAD request
-  per object.
+  `imports`, `import-uploads`, `public_assets`, and `agip-padron-archives`
+  buckets from both Supabase and S3. See [Two providers](#two-providers). Source
+  listings use the S3 listing's LastModified and skip content types, so rclone
+  does not send one HEAD request per object. When the backup fails or times out,
+  its `alert` job posts a link to the run in the Slack alerts channel.
 - `.github/workflows/restore-check.yml` fails when the newest daily dump is
   older than 36 hours, downloads it, verifies its SHA-256 checksum, restores it
   into the matching Supabase Postgres image, and checks that the application
@@ -78,6 +80,22 @@ S3** in the Supabase dashboard. Use the direct Storage endpoint supplied there.
 These S3 credentials bypass RLS and have access to every Storage bucket, so use
 a dedicated key pair and keep it exclusively in the GitHub environment.
 
+Additional S3 secrets, for a dedicated AWS user that can only list and read the
+five buckets:
+
+- `AWS_STORAGE_REGION`
+- `AWS_STORAGE_ACCESS_KEY_ID`
+- `AWS_STORAGE_SECRET_ACCESS_KEY`
+- `AWS_STORAGE_BUCKETS`: a JSON object that maps each of our bucket names to its
+  S3 bucket, such as `{"documents":"example-documents","imports":"example-imports"}`
+  with all five names. The workflow stops if one is missing, and masks each S3
+  name in the log.
+
+`SLACK_ALERTS_WEBHOOK` is the incoming webhook of the Slack alerts channel.
+
+The workflow stops when any of these secrets is missing, so add them before you
+merge a change that needs a new one.
+
 Scope the R2 credentials to this backup bucket only. The workflows need object
 list, read, write, and delete access because they compare incremental state,
 perform restore checks, and expire database archives.
@@ -95,6 +113,29 @@ reconstructible `public.iibb_padron_rates` table data. Compression reduces the
 R2 object size but happens after database egress. Update both pinned Postgres
 image digests deliberately whenever the production Supabase Postgres build is
 upgraded.
+
+## Two providers
+
+Files move from Supabase Storage to S3 one bucket at a time, so the backup reads
+both providers for every bucket:
+
+- R2 keys and the manifest use our bucket names (`documents`, `public_assets`,
+  and so on) for both providers. A restore does not depend on where a file was.
+- When both have a file at the same path, the S3 file is backed up, because the
+  app reads S3 first.
+- A file that moves to S3 with the same content is not uploaded to R2 again.
+  If the manifest has its MD5, it is not downloaded either. Files uploaded in
+  parts have no MD5, and manifest entries from before this change gain one on
+  their first run.
+- The run fails when either provider cannot be read. It never treats an
+  unreadable bucket as an empty one.
+- It skips temporary copies: `pending-uploads/` in `documents` and
+  `_storage-copy/` in `imports`.
+
+After each bucket, the job picks one random file from each provider, downloads
+its copy from R2 and compares its SHA-256 with the provider's file. An empty
+bucket passes. If the file changed after the listing, it tries another one,
+and logs a warning if all of them changed.
 
 ## Storage backup privacy and recovery model
 
@@ -157,7 +198,8 @@ locks take precedence over deletion requests.
 After configuring the new secrets and R2 locks:
 
 1. Run **Database Backup** manually and verify a new object under `db/daily/`.
-2. Run **Storage Backup** manually. The first run transfers the existing
+2. Run **Storage Backup** manually and require a `Storage backup verified` line
+   for each of the five buckets. The first run transfers the existing
    objects; later runs reuse unchanged content without publishing inventory
    metrics.
 3. Run **Database Restore Check** manually and require the full restore to pass.
