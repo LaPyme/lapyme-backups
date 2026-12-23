@@ -49,8 +49,7 @@ SKIPPED_PREFIXES = {
     "imports": "_storage-copy/",
 }
 
-# A file can change between the listing and the check. Try this many before the
-# check gives up.
+# A file can change between the listing and the check. Try up to this many.
 VERIFY_CANDIDATES = 5
 
 
@@ -452,7 +451,13 @@ def verify_backup(
             if current and is_unchanged(current[0], entry):
                 raise BackupError("Backed up object differs from its source")
             # Otherwise it was replaced or deleted after the listing.
-    raise BackupError("No stable object was available to verify")
+    # A provider with few files can lose all of them during a run, such as the
+    # last one that moves. The copies in R2 matched their hashes, so go on.
+    print(
+        f"::warning::Every {provider.label} file sampled in {bucket} changed during "
+        "the run, so none was compared with its source.",
+        flush=True,
+    )
 
 
 def backup_changed_objects(

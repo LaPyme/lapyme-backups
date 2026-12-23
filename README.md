@@ -124,8 +124,9 @@ both providers for every bucket:
 - When both have a file at the same path, the S3 file is backed up, because the
   app reads S3 first.
 - A file that moves to S3 with the same content is not uploaded to R2 again.
-  Its MD5 shows that it is the same file, so it is not downloaded either. A file
-  uploaded in parts has no MD5 and is downloaded once to compare.
+  If the manifest has its MD5, it is not downloaded either. Files uploaded in
+  parts have no MD5, and manifest entries from before this change gain one on
+  their first run.
 - The run fails when either provider cannot be read. It never treats an
   unreadable bucket as an empty one.
 - It skips temporary copies: `pending-uploads/` in `documents` and
@@ -133,7 +134,8 @@ both providers for every bucket:
 
 After each bucket, the job picks one random file from each provider, downloads
 its copy from R2 and compares its SHA-256 with the provider's file. An empty
-bucket passes. If the file changed after the listing, it tries another one.
+bucket passes. If the file changed after the listing, it tries another one,
+and logs a warning if all of them changed.
 
 ## Storage backup privacy and recovery model
 

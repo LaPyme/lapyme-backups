@@ -6,6 +6,7 @@ import dataclasses
 import hashlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import sys
@@ -435,7 +436,7 @@ class BackupStorageTests(unittest.TestCase):
 
         listing_arguments = run.call_args_list[0].args[1]
         self.assertEqual(listing_arguments[0], "lsjson")
-        for flag in ("--fast-list", "--no-mimetype", "--use-server-modtime"):
+        for flag in ("--hash", "--fast-list", "--no-mimetype", "--use-server-modtime"):
             self.assertIn(flag, listing_arguments)
         entries = uploaded_manifest["buckets"]["documents"]["objects"]
         self.assertEqual(entries[0]["mime_type"], "application/pdf")
@@ -682,17 +683,20 @@ class TwoProviderTests(unittest.TestCase):
                     self.run_backup()
 
     def test_fails_when_the_copy_in_r2_is_missing_or_corrupt(self) -> None:
-        self.s3["org/file.pdf"] = b"content"
-
         def corrupt() -> None:
             self.r2[self.rclone.uploads[-1]] = b"garbage"
 
         def lose() -> None:
             del self.r2[self.rclone.uploads[-1]]
 
-        for damage in (corrupt, lose):
-            with self.subTest(damage=damage.__name__):
+        for damage, files in itertools.product(
+            (corrupt, lose), (self.supabase, self.s3)
+        ):
+            with self.subTest(damage=damage.__name__, in_s3=files is self.s3):
                 self.r2.clear()
+                self.supabase.clear()
+                self.s3.clear()
+                files["org/file.pdf"] = b"content"
                 self.rclone.after_copy = damage
                 with self.assertRaises(backup_storage.BackupError):
                     self.run_backup()
@@ -732,6 +736,17 @@ class TwoProviderTests(unittest.TestCase):
                     backup_storage.random, "sample", side_effect=lambda items, _: items
                 ):
                     self.run_backup()
+
+    def test_goes_on_when_the_only_file_is_deleted_during_the_run(self) -> None:
+        self.s3["org/file.pdf"] = b"content"
+        self.imports["org/import.csv"] = b"import"
+        self.rclone.after_copy = self.s3.clear
+
+        output = self.run_backup()
+
+        self.assertIn("::warning::Every S3 file sampled in documents changed", output)
+        self.assertNotIn("org/", output)
+        self.assertEqual(self.restored("imports"), {"org/import.csv": b"import"})
 
     def test_settings_require_an_s3_bucket_for_every_bucket(self) -> None:
         names = {name: f"s3-{index}" for index, name in enumerate(BUCKETS)}

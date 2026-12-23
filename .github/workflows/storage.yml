@@ -44,6 +44,7 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          SLACK_ALERTS_WEBHOOK: ${{ secrets.SLACK_ALERTS_WEBHOOK }}
         run: |
           set -euo pipefail
 
@@ -59,7 +60,8 @@ jobs:
             R2_ACCESS_KEY_ID \
             R2_SECRET_ACCESS_KEY \
             R2_ENDPOINT \
-            R2_BUCKET
+            R2_BUCKET \
+            SLACK_ALERTS_WEBHOOK
           do
             if [ -z "${!var:-}" ]; then
               echo "::error::Missing required secret: $var"
