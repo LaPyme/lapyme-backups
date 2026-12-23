@@ -1,3 +1,4 @@
+import json
 import os
 import pathlib
 import re
@@ -124,6 +125,89 @@ class R2UploadRetryTest(unittest.TestCase):
         code, uploads, _ = self.run_upload(DUMP, 99)
         self.assertNotEqual(code, 0)
         self.assertEqual(uploads, [f"s3://bucket/db/daily/{DUMP}"] * 4)
+
+
+VALIDATE_STEP = "Validate and mask backup configuration"
+ALERT_STEP = "Post the failure to Slack"
+
+
+class StorageWorkflowTest(unittest.TestCase):
+    def validate(self, **overrides: str) -> subprocess.CompletedProcess[str]:
+        workflow = (WORKFLOWS / "storage.yml").read_text(encoding="utf-8")
+        match = re.search(r"^  STORAGE_BUCKETS: (.+)$", workflow, re.MULTILINE)
+        assert match is not None
+        buckets = match.group(1)
+        self.assertEqual(len(buckets.split(",")), 5)
+        script = step_script("storage.yml", VALIDATE_STEP)
+        required = script.split("for var in", 1)[1].split("do\n", 1)[0]
+        environment = {name: "value" for name in re.findall(r"[A-Z0-9_]+", required)}
+        environment |= {
+            "PATH": os.environ["PATH"],
+            "STORAGE_BUCKETS": buckets,
+            "SUPABASE_STORAGE_ENDPOINT": "https://supabase.invalid",
+            "R2_ENDPOINT": "https://r2.invalid",
+            "AWS_STORAGE_BUCKETS": json.dumps(
+                {name: f"private-{index}" for index, name in enumerate(buckets.split(","))}
+            ),
+        }
+        return subprocess.run(
+            ["bash", "-e", "-c", script],
+            env=environment | overrides,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def test_masks_every_s3_bucket_name(self) -> None:
+        result = self.validate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for index in range(5):
+            self.assertIn(f"::add-mask::private-{index}\n", result.stdout)
+
+    def test_stops_without_printing_an_invalid_bucket_map(self) -> None:
+        for value in ("", "private-name", '["private-name"]', '{"documents":"private-name"}'):
+            with self.subTest(value=value):
+                result = self.validate(AWS_STORAGE_BUCKETS=value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("::error::", result.stdout + result.stderr)
+                self.assertNotIn("private-name", result.stdout + result.stderr)
+
+    def test_alerts_whenever_the_backup_does_not_succeed(self) -> None:
+        # A step in the backup job would not run if the job loses its runner.
+        workflow = (WORKFLOWS / "storage.yml").read_text(encoding="utf-8")
+        alert = workflow.split("\n  alert:\n", 1)[1]
+        self.assertIn("    needs: backup\n", alert)
+        self.assertIn(
+            "    if: ${{ always() && needs.backup.result != 'success' }}\n", alert
+        )
+
+    def test_alert_sends_valid_json_and_hides_the_webhook(self) -> None:
+        for status in (0, 22):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                curl = root / "curl"
+                curl.write_text(
+                    f'#!/bin/bash\nprintf "%s\\n" "$@" > arguments.log\nexit {status}\n',
+                    encoding="utf-8",
+                )
+                curl.chmod(0o755)
+                result = subprocess.run(
+                    ["bash", "-e", "-c", step_script("storage.yml", ALERT_STEP)],
+                    cwd=root,
+                    env={
+                        "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
+                        "SLACK_ALERTS_WEBHOOK": "https://slack.invalid/secret",
+                        "RUN_URL": "https://github.invalid/runs/1",
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                self.assertEqual(result.returncode == 0, status == 0)
+                self.assertNotIn("slack.invalid", result.stdout + result.stderr)
+                arguments = (root / "arguments.log").read_text().splitlines()
+                payload = json.loads(arguments[arguments.index("--data") + 1])
+                self.assertIn("https://github.invalid/runs/1", payload["text"])
 
 
 if __name__ == "__main__":

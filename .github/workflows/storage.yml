@@ -15,7 +15,7 @@ concurrency:
 
 env:
   R2_STORAGE_PREFIX: storage/v1
-  STORAGE_BUCKETS: documents,imports,public_assets
+  STORAGE_BUCKETS: documents,imports,import-uploads,public_assets,agip-padron-archives
   STORAGE_BATCH_SIZE: "2000"
   STORAGE_TRANSFERS: "32"
   STORAGE_CHECKERS: "64"
@@ -36,6 +36,10 @@ jobs:
           SUPABASE_STORAGE_REGION: ${{ secrets.SUPABASE_STORAGE_REGION }}
           SUPABASE_STORAGE_ACCESS_KEY_ID: ${{ secrets.SUPABASE_STORAGE_ACCESS_KEY_ID }}
           SUPABASE_STORAGE_SECRET_ACCESS_KEY: ${{ secrets.SUPABASE_STORAGE_SECRET_ACCESS_KEY }}
+          AWS_STORAGE_REGION: ${{ secrets.AWS_STORAGE_REGION }}
+          AWS_STORAGE_ACCESS_KEY_ID: ${{ secrets.AWS_STORAGE_ACCESS_KEY_ID }}
+          AWS_STORAGE_SECRET_ACCESS_KEY: ${{ secrets.AWS_STORAGE_SECRET_ACCESS_KEY }}
+          AWS_STORAGE_BUCKETS: ${{ secrets.AWS_STORAGE_BUCKETS }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
@@ -48,6 +52,10 @@ jobs:
             SUPABASE_STORAGE_REGION \
             SUPABASE_STORAGE_ACCESS_KEY_ID \
             SUPABASE_STORAGE_SECRET_ACCESS_KEY \
+            AWS_STORAGE_REGION \
+            AWS_STORAGE_ACCESS_KEY_ID \
+            AWS_STORAGE_SECRET_ACCESS_KEY \
+            AWS_STORAGE_BUCKETS \
             R2_ACCESS_KEY_ID \
             R2_SECRET_ACCESS_KEY \
             R2_ENDPOINT \
@@ -60,13 +68,31 @@ jobs:
           done
 
           python3 - <<'PY'
+          import json
           import os
+          import sys
           from urllib.parse import urlsplit
 
           for variable in ("SUPABASE_STORAGE_ENDPOINT", "R2_ENDPOINT"):
               parsed = urlsplit(os.environ[variable])
               if parsed.hostname:
                   print(f"::add-mask::{parsed.hostname}")
+
+          # GitHub masks this secret only as a whole, so mask each bucket name.
+          try:
+              names = json.loads(os.environ["AWS_STORAGE_BUCKETS"])
+              expected = set(os.environ["STORAGE_BUCKETS"].split(","))
+              if set(names) != expected or not all(
+                  isinstance(name, str) and name for name in names.values()
+              ):
+                  raise ValueError
+          except (AttributeError, TypeError, ValueError):
+              sys.exit(
+                  "::error::AWS_STORAGE_BUCKETS must be a JSON object that maps "
+                  "each name in STORAGE_BUCKETS to its S3 bucket."
+              )
+          for name in names.values():
+              print(f"::add-mask::{name}")
           PY
 
       - name: Install checksum-pinned rclone
@@ -82,6 +108,12 @@ jobs:
           RCLONE_CONFIG_SUPABASE_ENDPOINT: ${{ secrets.SUPABASE_STORAGE_ENDPOINT }}
           RCLONE_CONFIG_SUPABASE_REGION: ${{ secrets.SUPABASE_STORAGE_REGION }}
           RCLONE_CONFIG_SUPABASE_FORCE_PATH_STYLE: "true"
+          AWS_STORAGE_BUCKETS: ${{ secrets.AWS_STORAGE_BUCKETS }}
+          RCLONE_CONFIG_AWS_TYPE: s3
+          RCLONE_CONFIG_AWS_PROVIDER: AWS
+          RCLONE_CONFIG_AWS_ACCESS_KEY_ID: ${{ secrets.AWS_STORAGE_ACCESS_KEY_ID }}
+          RCLONE_CONFIG_AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_STORAGE_SECRET_ACCESS_KEY }}
+          RCLONE_CONFIG_AWS_REGION: ${{ secrets.AWS_STORAGE_REGION }}
           RCLONE_CONFIG_R2_TYPE: s3
           RCLONE_CONFIG_R2_PROVIDER: Cloudflare
           RCLONE_CONFIG_R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -91,3 +123,39 @@ jobs:
           RCLONE_CONFIG_R2_FORCE_PATH_STYLE: "true"
           RCLONE_CONFIG_R2_NO_CHECK_BUCKET: "true"
         run: python3 scripts/backup-storage.py
+
+  alert:
+    # A separate job, so it also runs when the backup times out or loses its
+    # runner. The message links to the run and carries no paths or details.
+    needs: backup
+    if: ${{ always() && needs.backup.result != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: production-backups
+
+    steps:
+      - name: Post the failure to Slack
+        env:
+          SLACK_ALERTS_WEBHOOK: ${{ secrets.SLACK_ALERTS_WEBHOOK }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${SLACK_ALERTS_WEBHOOK:-}" ]; then
+            echo "::error::Missing required secret: SLACK_ALERTS_WEBHOOK"
+            exit 1
+          fi
+
+          if ! curl \
+            --fail \
+            --silent \
+            --output /dev/null \
+            --max-time 20 \
+            --retry 3 \
+            --header "Content-Type: application/json" \
+            --data "{\"text\":\"Storage Backup failed or timed out. Some files may have no backup from today: ${RUN_URL}\"}" \
+            "$SLACK_ALERTS_WEBHOOK"
+          then
+            echo "::error::The Slack alert could not be sent."
+            exit 1
+          fi
