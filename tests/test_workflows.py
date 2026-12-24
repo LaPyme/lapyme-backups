@@ -1,3 +1,5 @@
+import datetime
+import itertools
 import json
 import os
 import pathlib
@@ -49,13 +51,14 @@ fi
 def step_script(workflow: str, step: str) -> str:
     text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
     body = text.split(f"      - name: {step}\n", 1)[1]
-    body = body.split("\n      - name: ", 1)[0]
+    # Up to the next step or the next job.
+    body = re.split(r"\n {6}- name: |\n {2}\w+:\n", body, maxsplit=1)[0]
     return textwrap.dedent(body.split("        run: |\n", 1)[1])
 
 
 class R2UploadRetryTest(unittest.TestCase):
     def run_upload(
-        self, failing_file: str, failures: int
+        self, failing_file: str, failures: int, rehearsal: str = ""
     ) -> tuple[int, list[str], list[str]]:
         with tempfile.TemporaryDirectory() as directory:
             root = pathlib.Path(directory)
@@ -77,10 +80,12 @@ class R2UploadRetryTest(unittest.TestCase):
                     "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
                     "FAILING_FILE": failing_file,
                     "FAILURES": str(failures),
+                    "REHEARSAL": rehearsal,
                     "BACKUP_FILE": DUMP,
                     "CHECKSUM_FILE": CHECKSUM,
                     "DAILY_BACKUP_PREFIX": "db/daily",
                     "MONTHLY_BACKUP_PREFIX": "db/monthly",
+                    "REHEARSAL_BACKUP_PREFIX": "db/rehearsal",
                     "R2_BUCKET": "bucket",
                     "R2_ENDPOINT": "https://r2.invalid",
                 },
@@ -108,6 +113,17 @@ class R2UploadRetryTest(unittest.TestCase):
         )
         self.assertEqual(sleeps, [])
 
+    def test_a_rehearsal_makes_no_daily_or_monthly_copy(self) -> None:
+        code, uploads, _ = self.run_upload(DUMP, 0, rehearsal="true")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            uploads,
+            [
+                f"s3://bucket/db/rehearsal/{DUMP}",
+                f"s3://bucket/db/rehearsal/{CHECKSUM}",
+            ],
+        )
+
     def test_retries_a_failed_dump_upload(self) -> None:
         code, uploads, sleeps = self.run_upload(DUMP, 3)
         self.assertEqual(code, 0)
@@ -125,6 +141,110 @@ class R2UploadRetryTest(unittest.TestCase):
         code, uploads, _ = self.run_upload(DUMP, 99)
         self.assertNotEqual(code, 0)
         self.assertEqual(uploads, [f"s3://bucket/db/daily/{DUMP}"] * 4)
+
+
+class DatabaseBackupSwitchTest(unittest.TestCase):
+    def setUp(self) -> None:
+        workflow = (WORKFLOWS / "main.yml").read_text(encoding="utf-8")
+        jobs = workflow.split("\njobs:\n", 1)[1]
+        self.keepalive, self.backup = jobs.split("\n  backup:\n", 1)
+
+    def test_only_the_value_false_stops_the_scheduled_backup(self) -> None:
+        # An unset variable is an empty string, so the backup runs. GitHub sets
+        # no inputs on a schedule, and a manual run always works.
+        self.assertIn(
+            "    if: ${{ github.event_name == 'workflow_dispatch'"
+            " || vars.SUPABASE_DATABASE_BACKUP != 'false' }}\n",
+            self.backup,
+        )
+
+    def test_a_rehearsal_expires_nothing(self) -> None:
+        retention = self.backup.split("- name: Apply database backup retention\n", 1)[1]
+        self.assertTrue(
+            retention.lstrip().startswith(
+                "if: ${{ github.event_name != 'workflow_dispatch'"
+                " || (!inputs.skip_retention && !inputs.rehearsal) }}\n"
+            )
+        )
+
+    def test_keepalive_runs_without_the_backup_and_covers_every_schedule(self) -> None:
+        self.assertNotRegex(self.keepalive, r"(?m)^    (if|needs):")
+        match = re.search(r"for workflow in (.+); do", self.keepalive)
+        assert match is not None
+        scheduled = [
+            path.name
+            for path in WORKFLOWS.glob("*.yml")
+            if "\n  schedule:\n" in path.read_text(encoding="utf-8")
+        ]
+        self.assertEqual(sorted(match.group(1).split()), sorted(scheduled))
+
+
+FRESHNESS_STEP = "Check the newest daily backup"
+
+
+class FreshnessTest(unittest.TestCase):
+    def check(
+        self, *files: tuple[float, int, bool], list_status: int = 0
+    ) -> subprocess.CompletedProcess[str]:
+        """Each file is its age in hours, its size and whether it has a checksum."""
+        now = datetime.datetime.now(datetime.timezone.utc)
+        lines = ["2026-01-01 00:00:00          0 unrelated.txt"]
+        for age, size, checksum in files:
+            stamp = (now - datetime.timedelta(hours=age)).strftime("%Y%m%dT%H%M%SZ")
+            # The upload time says nothing about the age of the data.
+            lines.append(f"2026-01-01 00:00:00 {size:>10} backup_{stamp}.dump")
+            if checksum:
+                lines.append(f"2026-01-01 00:00:00         96 backup_{stamp}.dump.sha256")
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            (root / "listing").write_text("\n".join(lines) + "\n", encoding="utf-8")
+            aws = root / "aws"
+            aws.write_text(
+                "#!/bin/bash\n"
+                "echo 'could not connect to https://r2.invalid' >&2\n"
+                f"cat {root}/listing\nexit {list_status}\n",
+                encoding="utf-8",
+            )
+            aws.chmod(0o755)
+            return subprocess.run(
+                ["bash", "-e", "-c", step_script("freshness.yml", FRESHNESS_STEP)],
+                env={
+                    "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
+                    "AWS_ACCESS_KEY_ID": "value",
+                    "AWS_SECRET_ACCESS_KEY": "value",
+                    "DAILY_BACKUP_PREFIX": "db/daily",
+                    "MAX_AGE_HOURS": "6",
+                    "R2_BUCKET": "bucket",
+                    "R2_ENDPOINT": "https://r2.invalid",
+                },
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+
+    def assert_fails(self, message: str, *files: tuple[float, int, bool], **options: int) -> None:
+        result = self.check(*files, **options)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(message, result.stdout)
+        self.assertNotIn("r2.invalid", result.stdout + result.stderr)
+
+    def test_accepts_a_recent_backup(self) -> None:
+        for files in (
+            [(2, 500, True)],
+            [(26, 1000, True), (2, 500, True)],
+            [(5.9, 1000, True), (29.9, 1000, False)],
+        ):
+            with self.subTest(files=files):
+                result = self.check(*files)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("1000", result.stdout)
+
+    def test_fails_without_a_good_backup_from_today(self) -> None:
+        self.assert_fails("no daily database backup")
+        self.assert_fails("more than 6 hours old", (6.1, 1000, True))
+        self.assert_fails("has no checksum", (26, 1000, True), (2, 1000, False))
+        self.assert_fails("smaller than half", (50, 1, True), (26, 1000, True), (2, 499, True))
+        self.assert_fails("Could not list", (2, 1000, True), list_status=1)
 
 
 VALIDATE_STEP = "Validate and mask backup configuration"
@@ -172,18 +292,25 @@ class StorageWorkflowTest(unittest.TestCase):
                 self.assertIn("::error::", result.stdout + result.stderr)
                 self.assertNotIn("private-name", result.stdout + result.stderr)
 
-    def test_alerts_whenever_the_backup_does_not_succeed(self) -> None:
-        # A step in the backup job would not run if the job loses its runner.
-        workflow = (WORKFLOWS / "storage.yml").read_text(encoding="utf-8")
-        alert = workflow.split("\n  alert:\n", 1)[1]
-        self.assertIn("    needs: backup\n", alert)
-        self.assertIn(
-            "    if: ${{ always() && needs.backup.result != 'success' }}\n", alert
-        )
+
+class AlertTest(unittest.TestCase):
+    ALERTS = {"storage.yml": "backup", "freshness.yml": "check"}
+
+    def test_alerts_whenever_the_watched_job_does_not_succeed(self) -> None:
+        # A step in the same job would not run if the job loses its runner.
+        for name, job in self.ALERTS.items():
+            with self.subTest(workflow=name):
+                workflow = (WORKFLOWS / name).read_text(encoding="utf-8")
+                alert = workflow.split("\n  alert:\n", 1)[1]
+                self.assertIn(f"    needs: {job}\n", alert)
+                self.assertIn(
+                    f"    if: ${{{{ always() && needs.{job}.result != 'success' }}}}\n",
+                    alert,
+                )
 
     def test_alert_sends_valid_json_and_hides_the_webhook(self) -> None:
-        for status in (0, 22):
-            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+        for name, status in itertools.product(self.ALERTS, (0, 22)):
+            with self.subTest(workflow=name, status=status), tempfile.TemporaryDirectory() as directory:
                 root = pathlib.Path(directory)
                 curl = root / "curl"
                 curl.write_text(
@@ -192,7 +319,7 @@ class StorageWorkflowTest(unittest.TestCase):
                 )
                 curl.chmod(0o755)
                 result = subprocess.run(
-                    ["bash", "-e", "-c", step_script("storage.yml", ALERT_STEP)],
+                    ["bash", "-e", "-c", step_script(name, ALERT_STEP)],
                     cwd=root,
                     env={
                         "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",

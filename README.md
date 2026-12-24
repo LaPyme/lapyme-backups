@@ -14,14 +14,36 @@ and a portable restore path outside the Supabase control plane.
 | Data | Frequency | Destination | Retention/behavior |
 | --- | --- | --- | --- |
 | PostgreSQL | Daily at 03:00 Argentina | R2 `db/daily/` | Latest 35 dumps |
+| PostgreSQL rehearsal | Manual run with `rehearsal` | R2 `db/rehearsal/` | No retention |
 | PostgreSQL monthly archive | First successful daily run each UTC month | R2 `db/monthly/` | Latest 12 dumps |
 | Files in Supabase Storage and S3 | Daily after the database backup | R2 `storage/v1/` | Incremental, content-addressed, non-deleting |
-| Database restore check | Monthly | Disposable Supabase Postgres container | Full restore plus structural validation |
+| Database freshness check | Daily at 05:00 Argentina | Reads the list of R2 `db/daily/` | Slack alert when there is no good copy from today |
+| Database restore check | Monthly | Disposable Postgres container | Full restore plus structural validation |
 
 The previous `db/4h/` prefix is intentionally not read or deleted by the new
 workflows. Remove it only after the new daily backup, monthly archive, and
 restore check have all succeeded and an operator has explicitly approved that
 cleanup.
+
+## Two databases
+
+The database moves from Supabase to PlanetScale. A private repository backs up
+PlanetScale, from our own server, into the same R2 folders, with the same names,
+checksums and retention:
+
+- `backup_YYYYMMDDTHHMMSSZ.dump`, a custom-format dump. The time is UTC, at the
+  start of the dump.
+- `backup_YYYYMMDDTHHMMSSZ.dump.sha256`, the output of `sha256sum`. It is
+  uploaded last, so a dump without it is incomplete.
+
+The repository variable `SUPABASE_DATABASE_BACKUP` turns off the scheduled
+Supabase backup when it is `false`. **Not set means on.** A manual run always
+works. Both backups must not stay on after the switch: they would share the 35
+daily copies.
+
+A dump holds the name of its database, and the restore check reads it: `postgres`
+is Supabase and `lapyme` is PlanetScale. Supabase copies stay in `db/monthly/`
+for up to 12 months and must still restore.
 
 ## Workflows
 
@@ -29,10 +51,17 @@ cleanup.
   validates the custom archive, uploads it to R2 with up to four attempts per
   file, preserves the first successful dump of each month, and applies
   count-based retention. Its `keepalive` job
-  re-enables all three scheduled workflows every day: GitHub disables schedules
+  re-enables every scheduled workflow every day, also when the database backup
+  is off: GitHub disables schedules
   in a public repository after 60 days without commits, which stopped every
   backup between 2026-09-19 and 2026-10-24. Set `skip_retention` when manually
-  creating a backup for a restore test without expiring any existing copies.
+  creating a backup for a restore test without expiring any existing copies. Set
+  `rehearsal` to save it in `db/rehearsal/`, without the monthly copy or the
+  retention.
+- `.github/workflows/freshness.yml` fails when the newest file in `db/daily/` is
+  more than 6 hours old by the time in its name, is smaller than half of the
+  previous one, or has no checksum. Its `alert` job posts once to the Slack alerts
+  channel. It watches the backups of both databases.
 - `.github/workflows/storage.yml` incrementally backs up the `documents`,
   `imports`, `import-uploads`, `public_assets`, and `agip-padron-archives`
   buckets from both Supabase and S3. See [Two providers](#two-providers). Source
@@ -41,17 +70,18 @@ cleanup.
   its `alert` job posts a link to the run in the Slack alerts channel.
 - `.github/workflows/restore-check.yml` fails when the newest daily dump is
   older than 36 hours, downloads it, verifies its SHA-256 checksum, restores it
-  into the matching Supabase Postgres image, and checks that the application
-  schema is present and non-empty. Set `backup_key` on a manual run to check the
-  exact daily dump by filename, including an older dump. The check logs the
-  filename after it verifies the checksum. A failed restore lists failing schema
+  into the matching Postgres image, and checks that the application schema is
+  present and non-empty. Set `backup_key` on a manual run to check an exact dump,
+  such as `db/monthly/backup_YYYYMMDDTHHMMSSZ.dump`. It accepts `db/daily/`,
+  `db/monthly/` and `db/rehearsal/`; a filename alone is a daily dump. The check
+  logs the filename after it verifies the checksum. A failed restore lists failing schema
   objects. The workflow does not print row values.
   Roles are cluster-wide and not in the dump, so before restoring it creates,
   without login rights, every role the dump's policies name that the image
   lacks (today `support_storage_readonly`). A real restore needs the same roles
   created first.
 - `.github/workflows/ci.yml` runs public, secret-free tests for pull requests and
-  changes to `main`.
+  changes to `main`. They restore a dump of each database, so they need Docker.
 
 ## Required GitHub environment and secrets
 

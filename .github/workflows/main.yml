@@ -10,6 +10,10 @@ on:
         description: Create a backup without expiring older copies
         type: boolean
         default: false
+      rehearsal:
+        description: Save in db/rehearsal, without the monthly copy or the retention
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -21,6 +25,7 @@ concurrency:
 env:
   DAILY_BACKUP_PREFIX: db/daily
   MONTHLY_BACKUP_PREFIX: db/monthly
+  REHEARSAL_BACKUP_PREFIX: db/rehearsal
   DAILY_RETAIN_COUNT: "35"
   MONTHLY_RETAIN_COUNT: "12"
   # R2 rejects AWS region names such as us-west-2. Without an explicit region,
@@ -33,7 +38,7 @@ jobs:
   keepalive:
     # GitHub disables schedules in a public repository after 60 days without
     # commits, which silently stopped every backup in September 2026. Each
-    # daily run re-enables all three schedules. This job holds no production
+    # daily run re-enables every schedule, also when the backup below is off. This job holds no production
     # secrets, so it alone gets write access to Actions.
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -47,13 +52,16 @@ jobs:
         run: |
           set -euo pipefail
 
-          for workflow in main.yml storage.yml restore-check.yml; do
+          for workflow in main.yml storage.yml restore-check.yml freshness.yml; do
             gh api --method PUT \
               "repos/${GITHUB_REPOSITORY}/actions/workflows/${workflow}/enable"
           done
           echo "Backup schedules are enabled."
 
   backup:
+    # LaPyme/lapyme backs up PlanetScale. SUPABASE_DATABASE_BACKUP=false stops
+    # this one after the switch. Not set means on. A manual run always works.
+    if: ${{ github.event_name == 'workflow_dispatch' || vars.SUPABASE_DATABASE_BACKUP != 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     environment: production-backups
@@ -136,6 +144,7 @@ jobs:
 
       - name: Upload daily and monthly backup artifacts to R2
         env:
+          REHEARSAL: ${{ inputs.rehearsal }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
@@ -180,6 +189,12 @@ jobs:
             upload_file "$CHECKSUM_FILE" "$prefix"
           }
 
+          if [ "$REHEARSAL" = "true" ]; then
+            upload_artifacts "$REHEARSAL_BACKUP_PREFIX"
+            echo "Rehearsal database backup uploaded: $BACKUP_FILE"
+            exit 0
+          fi
+
           upload_artifacts "$DAILY_BACKUP_PREFIX"
           echo "Daily database backup uploaded: $BACKUP_FILE"
 
@@ -210,7 +225,7 @@ jobs:
           fi
 
       - name: Apply database backup retention
-        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.skip_retention }}
+        if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.skip_retention && !inputs.rehearsal) }}
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
