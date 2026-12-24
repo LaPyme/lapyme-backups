@@ -152,10 +152,10 @@ For every new or changed source object it:
 The checkpoints are append-only and make interrupted or timed-out runs resume
 from their latest completed batch. Unchanged content is not transferred again.
 Source deletions and overwrites do not destroy earlier R2 content. Routine
-workflow output contains bucket-level checkpoint percentages and final status
-only; archive sizes, object counts, customer paths, and byte totals remain
-private. Command failures are represented by a redacted reference rather than
-raw tool output.
+workflow output contains phase durations, bucket-level checkpoint percentages
+and final status only; archive sizes, object counts, customer paths, and byte
+totals remain private. Command failures are represented by a redacted reference
+rather than raw tool output.
 
 The Storage archive is append-only and does not currently garbage-collect old
 content versions. Add a reviewed retention/erasure process before treating it
