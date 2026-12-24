@@ -5,6 +5,13 @@ on:
     # 05:00 Argentina (UTC-3), two hours after the daily database backup.
     - cron: "0 8 * * *"
   workflow_dispatch:
+    inputs:
+      max_age_hours:
+        description: Fail when the newest daily backup is older than this many hours
+        required: true
+        # A manual run can start at any hour, so it accepts the backup of the
+        # last day. The scheduled run requires the one from two hours before.
+        default: "26"
 
 permissions:
   contents: read
@@ -15,7 +22,7 @@ concurrency:
 
 env:
   DAILY_BACKUP_PREFIX: db/daily
-  MAX_AGE_HOURS: "6"
+  MAX_AGE_HOURS: ${{ inputs.max_age_hours || '6' }}
   # R2 rejects AWS region names such as us-west-2. Without an explicit region,
   # the AWS CLI can pick one up from the runner, so always sign for "auto".
   AWS_REGION: auto
@@ -49,6 +56,11 @@ jobs:
               exit 1
             fi
           done
+
+          if ! [[ "$MAX_AGE_HOURS" =~ ^[1-9][0-9]{0,3}$ ]]; then
+            echo "::error::The maximum age must be a whole number of hours, from 1 to 9999."
+            exit 1
+          fi
 
           # The AWS CLI names the endpoint in its connection errors.
           if ! listing="$(
