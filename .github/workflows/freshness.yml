@@ -1,0 +1,131 @@
+name: Database Backup Freshness
+
+on:
+  schedule:
+    # 05:00 Argentina (UTC-3), two hours after the daily database backup.
+    - cron: "0 8 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: database-backup-freshness
+  cancel-in-progress: false
+
+env:
+  DAILY_BACKUP_PREFIX: db/daily
+  MAX_AGE_HOURS: "6"
+  # R2 rejects AWS region names such as us-west-2. Without an explicit region,
+  # the AWS CLI can pick one up from the runner, so always sign for "auto".
+  AWS_REGION: auto
+
+jobs:
+  check:
+    # The PlanetScale backup runs on our own server, so something outside that
+    # server must notice when it stops.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production-backups
+
+    steps:
+      - name: Check the newest daily backup
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+        run: |
+          set -euo pipefail
+
+          for var in \
+            AWS_ACCESS_KEY_ID \
+            AWS_SECRET_ACCESS_KEY \
+            R2_ENDPOINT \
+            R2_BUCKET
+          do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::Missing required secret: $var"
+              exit 1
+            fi
+          done
+
+          # The AWS CLI names the endpoint in its connection errors.
+          if ! listing="$(
+            aws s3 ls "s3://${R2_BUCKET}/${DAILY_BACKUP_PREFIX}/" \
+              --endpoint-url "$R2_ENDPOINT" 2>/dev/null
+          )"; then
+            echo "::error::Could not list the daily database backups."
+            exit 1
+          fi
+
+          # Filename and size, oldest first. The name has the time of the dump.
+          mapfile -t dumps < <(
+            awk '$4 ~ /^backup_[0-9]{8}T[0-9]{6}Z\.dump$/ {print $4, $3}' <<<"$listing" |
+              sort
+          )
+          if [ "${#dumps[@]}" -eq 0 ]; then
+            echo "::error::There is no daily database backup."
+            exit 1
+          fi
+          read -r newest newest_size <<<"${dumps[-1]}"
+
+          stamp="${newest#backup_}"
+          backup_epoch="$(date -u -d "${stamp:0:8} ${stamp:9:2}:${stamp:11:2}:${stamp:13:2}" +%s)"
+          age_seconds=$(($(date -u +%s) - backup_epoch))
+          if [ "$age_seconds" -gt $((MAX_AGE_HOURS * 3600)) ]; then
+            echo "::error::The newest daily database backup, ${newest}, is more than ${MAX_AGE_HOURS} hours old."
+            exit 1
+          fi
+
+          if ! awk -v name="${newest}.sha256" '$4 == name {found = 1} END {exit !found}' <<<"$listing"; then
+            echo "::error::The newest daily database backup, ${newest}, has no checksum."
+            exit 1
+          fi
+
+          # Sizes stay out of this public log.
+          if [ "${#dumps[@]}" -gt 1 ]; then
+            read -r _ previous_size <<<"${dumps[-2]}"
+            if [ $((newest_size * 2)) -lt "$previous_size" ]; then
+              echo "::error::The newest daily database backup, ${newest}, is smaller than half of the previous one."
+              exit 1
+            fi
+          fi
+
+          echo "The newest daily database backup is good: $newest"
+
+  alert:
+    # A separate job, so it also runs when the check times out or loses its
+    # runner.
+    needs: check
+    if: ${{ always() && needs.check.result != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: production-backups
+
+    steps:
+      - name: Post the failure to Slack
+        env:
+          SLACK_ALERTS_WEBHOOK: ${{ secrets.SLACK_ALERTS_WEBHOOK }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${SLACK_ALERTS_WEBHOOK:-}" ]; then
+            echo "::error::Missing required secret: SLACK_ALERTS_WEBHOOK"
+            exit 1
+          fi
+
+          if ! curl \
+            --fail \
+            --silent \
+            --output /dev/null \
+            --max-time 20 \
+            --retry 3 \
+            --header "Content-Type: application/json" \
+            --data "{\"text\":\"The database has no good copy from today. The run says why: ${RUN_URL}\"}" \
+            "$SLACK_ALERTS_WEBHOOK"
+          then
+            echo "::error::The Slack alert could not be sent."
+            exit 1
+          fi
