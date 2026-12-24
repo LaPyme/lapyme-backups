@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -619,6 +620,18 @@ class SourceTests(unittest.TestCase):
         # The empty bucket passes too.
         for bucket in self.config.buckets:
             self.assertIn(f"Storage backup verified: {bucket}.", output)
+
+    def test_log_does_not_depend_on_the_number_or_size_of_files(self) -> None:
+        def log() -> str:
+            # Durations are the only numbers that may differ between runs.
+            return re.sub(r" in \d+s\.", " in Ns.", self.run_backup())
+
+        self.config = dataclasses.replace(self.config, batch_size=100)
+        self.s3["org/s0.pdf"] = b"a"
+        few = log()
+        for index in range(1, 38):
+            self.s3[f"org/s{index}.pdf"] = b"larger content"
+        self.assertEqual(log(), few)
 
     def test_reuses_a_copy_whose_file_was_moved_to_s3(self) -> None:
         self.s3["org/file.pdf"] = b"same"
