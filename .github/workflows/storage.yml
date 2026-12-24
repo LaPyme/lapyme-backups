@@ -32,10 +32,6 @@ jobs:
 
       - name: Validate and mask backup configuration
         env:
-          SUPABASE_STORAGE_ENDPOINT: ${{ secrets.SUPABASE_STORAGE_ENDPOINT }}
-          SUPABASE_STORAGE_REGION: ${{ secrets.SUPABASE_STORAGE_REGION }}
-          SUPABASE_STORAGE_ACCESS_KEY_ID: ${{ secrets.SUPABASE_STORAGE_ACCESS_KEY_ID }}
-          SUPABASE_STORAGE_SECRET_ACCESS_KEY: ${{ secrets.SUPABASE_STORAGE_SECRET_ACCESS_KEY }}
           AWS_STORAGE_REGION: ${{ secrets.AWS_STORAGE_REGION }}
           AWS_STORAGE_ACCESS_KEY_ID: ${{ secrets.AWS_STORAGE_ACCESS_KEY_ID }}
           AWS_STORAGE_SECRET_ACCESS_KEY: ${{ secrets.AWS_STORAGE_SECRET_ACCESS_KEY }}
@@ -49,10 +45,6 @@ jobs:
           set -euo pipefail
 
           for var in \
-            SUPABASE_STORAGE_ENDPOINT \
-            SUPABASE_STORAGE_REGION \
-            SUPABASE_STORAGE_ACCESS_KEY_ID \
-            SUPABASE_STORAGE_SECRET_ACCESS_KEY \
             AWS_STORAGE_REGION \
             AWS_STORAGE_ACCESS_KEY_ID \
             AWS_STORAGE_SECRET_ACCESS_KEY \
@@ -75,10 +67,9 @@ jobs:
           import sys
           from urllib.parse import urlsplit
 
-          for variable in ("SUPABASE_STORAGE_ENDPOINT", "R2_ENDPOINT"):
-              parsed = urlsplit(os.environ[variable])
-              if parsed.hostname:
-                  print(f"::add-mask::{parsed.hostname}")
+          parsed = urlsplit(os.environ["R2_ENDPOINT"])
+          if parsed.hostname:
+              print(f"::add-mask::{parsed.hostname}")
 
           # GitHub masks this secret only as a whole, so mask each bucket name.
           try:
@@ -103,13 +94,6 @@ jobs:
       - name: Back up Storage objects to R2
         env:
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
-          RCLONE_CONFIG_SUPABASE_TYPE: s3
-          RCLONE_CONFIG_SUPABASE_PROVIDER: Other
-          RCLONE_CONFIG_SUPABASE_ACCESS_KEY_ID: ${{ secrets.SUPABASE_STORAGE_ACCESS_KEY_ID }}
-          RCLONE_CONFIG_SUPABASE_SECRET_ACCESS_KEY: ${{ secrets.SUPABASE_STORAGE_SECRET_ACCESS_KEY }}
-          RCLONE_CONFIG_SUPABASE_ENDPOINT: ${{ secrets.SUPABASE_STORAGE_ENDPOINT }}
-          RCLONE_CONFIG_SUPABASE_REGION: ${{ secrets.SUPABASE_STORAGE_REGION }}
-          RCLONE_CONFIG_SUPABASE_FORCE_PATH_STYLE: "true"
           AWS_STORAGE_BUCKETS: ${{ secrets.AWS_STORAGE_BUCKETS }}
           RCLONE_CONFIG_AWS_TYPE: s3
           RCLONE_CONFIG_AWS_PROVIDER: AWS

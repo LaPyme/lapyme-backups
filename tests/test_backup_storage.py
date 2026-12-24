@@ -6,7 +6,6 @@ import dataclasses
 import hashlib
 import importlib.util
 import io
-import itertools
 import json
 import os
 import sys
@@ -26,12 +25,6 @@ sys.modules[SPEC.name] = backup_storage
 SPEC.loader.exec_module(backup_storage)
 
 
-SUPABASE = backup_storage.Provider(
-    "Supabase", "supabase", {"documents": "documents", "imports": "imports"}
-)
-S3 = backup_storage.Provider(
-    "S3", "aws", {"documents": "s3-documents", "imports": "s3-imports"}
-)
 BUCKETS = (
     "documents",
     "imports",
@@ -44,7 +37,8 @@ BUCKETS = (
 def settings() -> backup_storage.Settings:
     return backup_storage.Settings(
         rclone="rclone",
-        providers=(SUPABASE,),
+        source_remote="aws",
+        source_buckets={"documents": "s3-documents", "imports": "s3-imports"},
         destination_remote="r2",
         destination_bucket="private-bucket",
         destination_prefix="storage/v1",
@@ -85,7 +79,7 @@ def manifest_item(path: str, md5: str, key: str, size: int = 10) -> dict[str, ob
 
 class BackupStorageTests(unittest.TestCase):
     def setUp(self) -> None:
-        # These tests fake rclone. TwoProviderTests covers the check itself.
+        # These tests fake rclone. SourceTests covers the check itself.
         verify = mock.patch.object(backup_storage, "verify_backup")
         verify.start()
         self.addCleanup(verify.stop)
@@ -195,7 +189,6 @@ class BackupStorageTests(unittest.TestCase):
 
         def back_up_batch(
             _settings: backup_storage.Settings,
-            _provider: backup_storage.Provider,
             _bucket: str,
             batch: list[dict[str, object]],
             _destination_objects: set[str],
@@ -231,7 +224,7 @@ class BackupStorageTests(unittest.TestCase):
             backup_storage.execute(config)
 
         self.assertEqual(
-            [len(call.args[3]) for call in changed.call_args_list],
+            [len(call.args[2]) for call in changed.call_args_list],
             [2, 2, 1],
         )
         self.assertEqual(
@@ -264,7 +257,6 @@ class BackupStorageTests(unittest.TestCase):
 
         def interrupt_second_batch(
             _settings: backup_storage.Settings,
-            _provider: backup_storage.Provider,
             _bucket: str,
             batch: list[dict[str, object]],
             _destination_objects: set[str],
@@ -318,7 +310,6 @@ class BackupStorageTests(unittest.TestCase):
 
         def back_up_remaining(
             _settings: backup_storage.Settings,
-            _provider: backup_storage.Provider,
             _bucket: str,
             batch: list[dict[str, object]],
             _destination_objects: set[str],
@@ -576,25 +567,20 @@ class FakeRclone:
         return b""
 
 
-class TwoProviderTests(unittest.TestCase):
+class SourceTests(unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.config = dataclasses.replace(
             settings(),
-            providers=(SUPABASE, S3),
             buckets=("documents", "imports"),
             temp_dir=Path(directory.name),
         )
-        self.supabase: dict[str, bytes] = {}
         self.s3: dict[str, bytes] = {}
-        self.imports: dict[str, bytes] = {}
         self.s3_imports: dict[str, bytes] = {}
         self.r2: dict[str, bytes] = {}
         self.rclone = FakeRclone(
             {
-                "supabase:documents": self.supabase,
-                "supabase:imports": self.imports,
                 "aws:s3-documents": self.s3,
                 "aws:s3-imports": self.s3_imports,
                 "r2:private-bucket": self.r2,
@@ -621,17 +607,12 @@ class TwoProviderTests(unittest.TestCase):
             for entry in manifest["buckets"][bucket]["objects"]
         }
 
-    def test_backs_up_both_providers_and_prefers_s3(self) -> None:
-        self.supabase.update({"org/old.pdf": b"old", "org/both.pdf": b"stale"})
-        self.s3.update({"org/new.pdf": b"new", "org/both.pdf": b"current"})
+    def test_backs_up_every_bucket_without_exposing_names(self) -> None:
+        self.s3["org/file.pdf"] = b"file"
 
         output = self.run_backup()
 
-        self.assertEqual(
-            self.restored("documents"),
-            {"org/old.pdf": b"old", "org/new.pdf": b"new", "org/both.pdf": b"current"},
-        )
-        self.assertNotIn(b"stale", self.r2.values())
+        self.assertEqual(self.restored("documents"), {"org/file.pdf": b"file"})
         for private in ("org/", "s3-documents"):
             self.assertNotIn(private, output)
             self.assertFalse([key for key in self.r2 if private in key])
@@ -639,21 +620,30 @@ class TwoProviderTests(unittest.TestCase):
         for bucket in self.config.buckets:
             self.assertIn(f"Storage backup verified: {bucket}.", output)
 
-    def test_does_not_copy_a_file_again_when_it_moves_to_s3(self) -> None:
-        self.supabase["org/file.pdf"] = b"same"
+    def test_reuses_a_copy_whose_file_was_moved_to_s3(self) -> None:
+        self.s3["org/file.pdf"] = b"same"
         self.run_backup()
         self.assertEqual(len(self.rclone.uploads), 1)
 
-        self.s3["org/file.pdf"] = b"same"
+        # The move gives the file a new date.
         self.rclone.mod_time = "2026-12-24T12:00:00Z"
         self.run_backup()
         self.assertEqual(self.rclone.downloads, [])
         self.assertEqual(self.rclone.uploads, [])
-
-        del self.supabase["org/file.pdf"]
-        self.run_backup()
-        self.assertEqual(self.rclone.uploads, [])
         self.assertEqual(self.restored("documents"), {"org/file.pdf": b"same"})
+
+    def test_keeps_the_copy_of_a_file_that_disappears(self) -> None:
+        self.s3.update({"org/gone.pdf": b"gone", "org/kept.pdf": b"kept"})
+        self.run_backup()
+        before = dict(self.r2)
+
+        del self.s3["org/gone.pdf"]
+        self.run_backup()
+
+        self.assertEqual(self.restored("documents"), {"org/kept.pdf": b"kept"})
+        self.assertIn(b"gone", self.r2.values())
+        # Every earlier copy and manifest is still there, unchanged.
+        self.assertEqual({key: self.r2.get(key) for key in before}, before)
 
     def test_entries_without_an_md5_are_reused_by_date_and_gain_one(self) -> None:
         # Every manifest written before the MD5 was read correctly.
@@ -669,14 +659,14 @@ class TwoProviderTests(unittest.TestCase):
         )
 
     def test_skips_temporary_copies_in_their_bucket_only(self) -> None:
-        for files in (self.supabase, self.s3, self.imports, self.s3_imports):
+        for files in (self.s3, self.s3_imports):
             files.update({"pending-uploads/a": b"a", "_storage-copy/b": b"b"})
         self.run_backup()
         self.assertEqual(set(self.restored("documents")), {"_storage-copy/b"})
         self.assertEqual(set(self.restored("imports")), {"pending-uploads/a"})
 
-    def test_fails_when_either_provider_cannot_be_read(self) -> None:
-        for root in ("supabase:documents", "aws:s3-documents"):
+    def test_fails_when_a_bucket_cannot_be_read(self) -> None:
+        for root in ("aws:s3-documents", "aws:s3-imports"):
             with self.subTest(root=root):
                 self.rclone.unreadable = {root}
                 with self.assertRaises(backup_storage.BackupError):
@@ -689,24 +679,20 @@ class TwoProviderTests(unittest.TestCase):
         def lose() -> None:
             del self.r2[self.rclone.uploads[-1]]
 
-        for damage, files in itertools.product(
-            (corrupt, lose), (self.supabase, self.s3)
-        ):
-            with self.subTest(damage=damage.__name__, in_s3=files is self.s3):
+        for damage in (corrupt, lose):
+            with self.subTest(damage=damage.__name__):
                 self.r2.clear()
-                self.supabase.clear()
-                self.s3.clear()
-                files["org/file.pdf"] = b"content"
+                self.s3["org/file.pdf"] = b"content"
                 self.rclone.after_copy = damage
                 with self.assertRaises(backup_storage.BackupError):
                     self.run_backup()
 
     def verify(self, entry: dict[str, object]) -> None:
         with mock.patch.object(backup_storage, "run_rclone", self.rclone):
-            backup_storage.verify_backup(self.config, S3, "documents", [entry])
+            backup_storage.verify_backup(self.config, "documents", [entry])
 
     def test_fails_when_the_copy_in_r2_differs_from_its_source(self) -> None:
-        # The listing reports the hash of the file that the provider has now, so
+        # The listing reports the hash of the file that S3 has now, so
         # the entry says that the wrong bytes in R2 came from this same file.
         self.s3["org/file.pdf"] = b"right"
         content_hash = hashlib.sha256(b"wrong").hexdigest()
@@ -739,12 +725,12 @@ class TwoProviderTests(unittest.TestCase):
 
     def test_goes_on_when_the_only_file_is_deleted_during_the_run(self) -> None:
         self.s3["org/file.pdf"] = b"content"
-        self.imports["org/import.csv"] = b"import"
+        self.s3_imports["org/import.csv"] = b"import"
         self.rclone.after_copy = self.s3.clear
 
         output = self.run_backup()
 
-        self.assertIn("::warning::Every S3 file sampled in documents changed", output)
+        self.assertIn("::warning::Every file sampled in documents changed", output)
         self.assertNotIn("org/", output)
         self.assertEqual(self.restored("imports"), {"org/import.csv": b"import"})
 
@@ -760,9 +746,10 @@ class TwoProviderTests(unittest.TestCase):
             loaded = backup_storage.Settings.from_environment()
         self.assertEqual(loaded.buckets, BUCKETS)
         self.assertEqual(
-            [provider.location("documents", "a/b") for provider in loaded.providers],
-            ["supabase:documents/a/b", "aws:s3-0/a/b"],
+            [loaded.source(name) for name in BUCKETS],
+            [f"aws:s3-{index}" for index in range(len(BUCKETS))],
         )
+        self.assertEqual(loaded.source("documents", "a/b"), "aws:s3-0/a/b")
 
         for invalid in (
             "",
