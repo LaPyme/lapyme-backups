@@ -613,6 +613,7 @@ def upload_manifest(settings: Settings, manifest: dict[str, Any]) -> str:
 
 
 def report_phase(label: str, started: float) -> None:
+    # The log is public, so a label never carries object counts or sizes.
     print(
         f"Storage backup phase finished: {label} in {time.monotonic() - started:.0f}s.",
         flush=True,
@@ -625,7 +626,7 @@ def execute(settings: Settings) -> dict[str, dict[str, int]]:
     report_phase("previous manifest load", started)
     started = time.monotonic()
     destination_objects = list_destination_objects(settings)
-    report_phase(f"backup inventory ({len(destination_objects)} objects)", started)
+    report_phase("backup inventory", started)
     previous_by_bucket = {
         bucket: previous_bucket_map(settings, previous_manifest, bucket)
         for bucket in settings.buckets
@@ -654,10 +655,7 @@ def execute(settings: Settings) -> dict[str, dict[str, int]]:
         source_objects: dict[str, tuple[Provider, dict[str, Any]]] = {}
         for provider in settings.providers:
             listed = list_provider_objects(settings, provider, bucket)
-            report_phase(
-                f"{bucket} inventory in {provider.label} ({len(listed)} objects)",
-                started,
-            )
+            report_phase(f"{bucket} inventory in {provider.label}", started)
             started = time.monotonic()
             for source_path, source in listed.items():
                 source_objects[source_path] = (provider, source)

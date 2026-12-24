@@ -9,6 +9,7 @@ import io
 import itertools
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -638,6 +639,20 @@ class TwoProviderTests(unittest.TestCase):
         # The empty bucket passes too.
         for bucket in self.config.buckets:
             self.assertIn(f"Storage backup verified: {bucket}.", output)
+
+    def test_log_does_not_depend_on_the_number_or_size_of_files(self) -> None:
+        def log() -> str:
+            # Durations are the only numbers that may differ between runs.
+            return re.sub(r" in \d+s\.", " in Ns.", self.run_backup())
+
+        self.config = dataclasses.replace(self.config, batch_size=100)
+        self.supabase["org/0.pdf"] = b"a"
+        self.s3["org/s0.pdf"] = b"a"
+        few = log()
+        for index in range(1, 38):
+            self.supabase[f"org/{index}.pdf"] = b"larger content"
+            self.s3[f"org/s{index}.pdf"] = b"larger content"
+        self.assertEqual(log(), few)
 
     def test_does_not_copy_a_file_again_when_it_moves_to_s3(self) -> None:
         self.supabase["org/file.pdf"] = b"same"
