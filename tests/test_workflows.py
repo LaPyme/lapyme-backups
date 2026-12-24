@@ -144,7 +144,6 @@ class StorageWorkflowTest(unittest.TestCase):
         environment |= {
             "PATH": os.environ["PATH"],
             "STORAGE_BUCKETS": buckets,
-            "SUPABASE_STORAGE_ENDPOINT": "https://supabase.invalid",
             "R2_ENDPOINT": "https://r2.invalid",
             "AWS_STORAGE_BUCKETS": json.dumps(
                 {name: f"private-{index}" for index, name in enumerate(buckets.split(","))}
