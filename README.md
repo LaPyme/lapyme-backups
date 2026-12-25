@@ -61,7 +61,9 @@ for up to 12 months and must still restore.
 - `.github/workflows/freshness.yml` fails when the newest file in `db/daily/` is
   more than 6 hours old by the time in its name, is smaller than half of the
   previous one, or has no checksum. Its `alert` job posts once to the Slack alerts
-  channel. It watches the backups of both databases.
+  channel. It watches the backups of both databases. A manual run accepts a file
+  of up to 26 hours, or of the `max_age_hours` that you give it, so it can run at
+  any hour without a false alert.
 - `.github/workflows/storage.yml` incrementally backs up the `documents`,
   `imports`, `import-uploads`, `public_assets`, and `agip-padron-archives`
   buckets from both Supabase and S3. See [Two providers](#two-providers). Source

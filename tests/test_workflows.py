@@ -184,7 +184,7 @@ FRESHNESS_STEP = "Check the newest daily backup"
 
 class FreshnessTest(unittest.TestCase):
     def check(
-        self, *files: tuple[float, int, bool], list_status: int = 0
+        self, *files: tuple[float, int, bool], list_status: int = 0, max_age: str = "6"
     ) -> subprocess.CompletedProcess[str]:
         """Each file is its age in hours, its size and whether it has a checksum."""
         now = datetime.datetime.now(datetime.timezone.utc)
@@ -213,7 +213,7 @@ class FreshnessTest(unittest.TestCase):
                     "AWS_ACCESS_KEY_ID": "value",
                     "AWS_SECRET_ACCESS_KEY": "value",
                     "DAILY_BACKUP_PREFIX": "db/daily",
-                    "MAX_AGE_HOURS": "6",
+                    "MAX_AGE_HOURS": max_age,
                     "R2_BUCKET": "bucket",
                     "R2_ENDPOINT": "https://r2.invalid",
                 },
@@ -222,7 +222,7 @@ class FreshnessTest(unittest.TestCase):
                 timeout=30,
             )
 
-    def assert_fails(self, message: str, *files: tuple[float, int, bool], **options: int) -> None:
+    def assert_fails(self, message: str, *files: tuple[float, int, bool], **options: int | str) -> None:
         result = self.check(*files, **options)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(message, result.stdout)
@@ -245,6 +245,18 @@ class FreshnessTest(unittest.TestCase):
         self.assert_fails("has no checksum", (26, 1000, True), (2, 1000, False))
         self.assert_fails("smaller than half", (50, 1, True), (26, 1000, True), (2, 499, True))
         self.assert_fails("Could not list", (2, 1000, True), list_status=1)
+
+    def test_a_manual_run_can_accept_an_older_backup(self) -> None:
+        result = self.check((40, 1000, True), (16, 1000, True), max_age="26")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_fails("more than 26 hours old", (26.1, 1000, True), max_age="26")
+        for max_age in ("0", "1.5", "a day", "x[$(exit 1)]"):
+            with self.subTest(max_age=max_age):
+                self.assert_fails("whole number of hours", (2, 1000, True), max_age=max_age)
+
+    def test_the_scheduled_run_keeps_the_six_hour_limit(self) -> None:
+        workflow = (WORKFLOWS / "freshness.yml").read_text(encoding="utf-8")
+        self.assertIn("  MAX_AGE_HOURS: ${{ inputs.max_age_hours || '6' }}\n", workflow)
 
 
 VALIDATE_STEP = "Validate and mask backup configuration"
