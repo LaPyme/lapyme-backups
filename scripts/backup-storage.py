@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Create a privacy-safe, incremental backup of Supabase Storage and S3 in R2.
+"""Create a privacy-safe, incremental backup of the files in S3 to R2.
 
-Each bucket is read from both providers and stored under one name, so its
-backup stays in the same place while its files move from Supabase to S3.
+R2 keys and manifests use our bucket names, not the S3 names, so a backup does
+not depend on where the files are stored.
 
 Object paths can contain customer identifiers and original filenames. They are
 kept only inside an R2-hosted manifest; public workflow logs and R2 object keys
@@ -57,20 +57,6 @@ class BackupError(RuntimeError):
     """An intentionally redacted backup failure."""
 
 
-@dataclass(frozen=True)
-class Provider:
-    """A place that files are read from."""
-
-    label: str
-    remote: str
-    # Our bucket name to the provider's own name.
-    bucket_names: dict[str, str]
-
-    def location(self, bucket: str, path: str = "") -> str:
-        suffix = f"/{path}" if path else ""
-        return f"{self.remote}:{self.bucket_names[bucket]}{suffix}"
-
-
 def parse_s3_bucket_names(raw: str, buckets: tuple[str, ...]) -> dict[str, str]:
     try:
         value = json.loads(raw)
@@ -93,9 +79,9 @@ def parse_s3_bucket_names(raw: str, buckets: tuple[str, ...]) -> dict[str, str]:
 @dataclass(frozen=True)
 class Settings:
     rclone: str
-    # In order of preference, lowest first: the last provider wins a path that
-    # more than one has. The app also reads S3 first.
-    providers: tuple[Provider, ...]
+    source_remote: str
+    # Our bucket name to its S3 name.
+    source_buckets: dict[str, str]
     destination_remote: str
     destination_bucket: str
     destination_prefix: str
@@ -140,13 +126,9 @@ class Settings:
 
         return cls(
             rclone=os.environ.get("RCLONE_BIN", "rclone"),
-            providers=(
-                Provider("Supabase", "supabase", {name: name for name in buckets}),
-                Provider(
-                    "S3",
-                    "aws",
-                    parse_s3_bucket_names(required["AWS_STORAGE_BUCKETS"], buckets),
-                ),
+            source_remote="aws",
+            source_buckets=parse_s3_bucket_names(
+                required["AWS_STORAGE_BUCKETS"], buckets
             ),
             destination_remote=os.environ.get("DESTINATION_REMOTE", "r2"),
             destination_bucket=required["R2_BUCKET"],
@@ -157,6 +139,10 @@ class Settings:
             transfers=bounded_integer("STORAGE_TRANSFERS", 32, 128),
             checkers=bounded_integer("STORAGE_CHECKERS", 64, 256),
         )
+
+    def source(self, bucket: str, path: str = "") -> str:
+        suffix = f"/{path}" if path else ""
+        return f"{self.source_remote}:{self.source_buckets[bucket]}{suffix}"
 
     def destination(self, path: str = "") -> str:
         suffix = f"/{path}" if path else ""
@@ -208,7 +194,7 @@ def source_md5(item: dict[str, Any]) -> str:
 def is_unchanged(source: dict[str, Any], entry: dict[str, Any]) -> bool:
     """Compare a listed file with its manifest entry.
 
-    A file that moves to another provider gets a new date, so the MD5 decides
+    A file that is copied to another bucket gets a new date, so the MD5 decides
     when both have one. Entries written before the manifest stored it have only
     the size and date.
     """
@@ -377,9 +363,7 @@ def file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def list_provider_objects(
-    settings: Settings, provider: Provider, bucket: str
-) -> dict[str, dict[str, Any]]:
+def list_source_objects(settings: Settings, bucket: str) -> dict[str, dict[str, Any]]:
     raw = run_rclone(
         settings,
         [
@@ -388,7 +372,7 @@ def list_provider_objects(
             "--files-only",
             "--hash",
             *SOURCE_LISTING_FLAGS,
-            provider.location(bucket),
+            settings.source(bucket),
         ],
     )
     # Skip here and not with an rclone filter: a directory filter makes rclone
@@ -414,11 +398,10 @@ def download_if_present(settings: Settings, location: str, local_path: Path) -> 
 
 def verify_backup(
     settings: Settings,
-    provider: Provider,
     bucket: str,
     entries: list[dict[str, Any]],
 ) -> None:
-    """Compare one random file in R2 with the provider that it came from."""
+    """Compare one random file in R2 with its source."""
     if not entries:
         return
     candidates = random.sample(entries, min(VERIFY_CANDIDATES, len(entries)))
@@ -436,7 +419,7 @@ def verify_backup(
             if backup_hash != entry["backup_key"].rsplit("/", 1)[-1]:
                 raise BackupError("Backed up object is corrupt")
 
-            location = provider.location(bucket, entry["path"])
+            location = settings.source(bucket, entry["path"])
             if not download_if_present(settings, location, source_path):
                 continue  # Deleted after the listing.
             if file_sha256(source_path) == backup_hash:
@@ -451,18 +434,17 @@ def verify_backup(
             if current and is_unchanged(current[0], entry):
                 raise BackupError("Backed up object differs from its source")
             # Otherwise it was replaced or deleted after the listing.
-    # A provider with few files can lose all of them during a run, such as the
-    # last one that moves. The copies in R2 matched their hashes, so go on.
+    # A bucket with few files can lose all of them during a run. The copies in
+    # R2 matched their hashes, so go on.
     print(
-        f"::warning::Every {provider.label} file sampled in {bucket} changed during "
-        "the run, so none was compared with its source.",
+        f"::warning::Every file sampled in {bucket} changed during the run, so none "
+        "was compared with its source.",
         flush=True,
     )
 
 
 def backup_changed_objects(
     settings: Settings,
-    provider: Provider,
     bucket: str,
     sources: list[dict[str, Any]],
     destination_objects: set[str],
@@ -501,7 +483,7 @@ def backup_changed_objects(
                 str(settings.transfers),
                 "--checkers",
                 str(settings.checkers),
-                provider.location(bucket),
+                settings.source(bucket),
                 str(source_root),
             ],
         )
@@ -650,25 +632,18 @@ def execute(settings: Settings) -> dict[str, dict[str, int]]:
 
     for bucket in settings.buckets:
         started = time.monotonic()
-        # A failed listing stops the run, so a provider that cannot be read is
+        # A failed listing stops the run, so a bucket that cannot be read is
         # never taken for an empty one.
-        source_objects: dict[str, tuple[Provider, dict[str, Any]]] = {}
-        for provider in settings.providers:
-            listed = list_provider_objects(settings, provider, bucket)
-            report_phase(f"{bucket} inventory in {provider.label}", started)
-            started = time.monotonic()
-            for source_path, source in listed.items():
-                source_objects[source_path] = (provider, source)
+        source_objects = list_source_objects(settings, bucket)
+        report_phase(f"{bucket} inventory", started)
         previous = previous_by_bucket[bucket]
         entries: list[dict[str, Any]] = []
-        changed_sources: dict[str, list[dict[str, Any]]] = {
-            provider.label: [] for provider in settings.providers
-        }
+        changed_sources: list[dict[str, Any]] = []
         reused = 0
         uploaded = 0
         uploaded_bytes = 0
 
-        for source_path, (provider, source) in source_objects.items():
+        for source_path, source in source_objects.items():
             prior = previous.get(source_path)
             prior_key = prior.get("backup_key") if prior else None
             if (
@@ -681,22 +656,18 @@ def execute(settings: Settings) -> dict[str, dict[str, int]]:
                 reused += 1
                 entries.append(create_manifest_entry(source, backup_key, prior))
             else:
-                changed_sources[provider.label].append(source)
+                changed_sources.append(source)
 
         entries.sort(key=lambda item: item["path"])
         manifest["buckets"][bucket] = {"objects": entries}
 
         batches = [
-            (provider, changed_sources[provider.label][index : index + settings.batch_size])
-            for provider in settings.providers
-            for index in range(
-                0, len(changed_sources[provider.label]), settings.batch_size
-            )
+            changed_sources[index : index + settings.batch_size]
+            for index in range(0, len(changed_sources), settings.batch_size)
         ]
-        for batch_index, (provider, batch) in enumerate(batches, start=1):
+        for batch_index, batch in enumerate(batches, start=1):
             changed_results = backup_changed_objects(
                 settings,
-                provider,
                 bucket,
                 batch,
                 destination_objects,
@@ -729,17 +700,7 @@ def execute(settings: Settings) -> dict[str, dict[str, int]]:
                 flush=True,
             )
 
-        for provider in settings.providers:
-            verify_backup(
-                settings,
-                provider,
-                bucket,
-                [
-                    entry
-                    for entry in entries
-                    if source_objects[entry["path"]][0] is provider
-                ],
-            )
+        verify_backup(settings, bucket, entries)
         print(f"Storage backup verified: {bucket}.", flush=True)
 
         summaries[bucket] = {
