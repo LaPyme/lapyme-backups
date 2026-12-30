@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       backup_key:
-        description: Daily backup filename to restore (defaults to the newest)
+        description: Backup to restore, such as db/monthly/backup_YYYYMMDDTHHMMSSZ.dump (defaults to the newest daily one)
         type: string
         required: false
 
@@ -23,8 +23,10 @@ env:
   # R2 rejects AWS region names such as us-west-2. Without an explicit region,
   # the AWS CLI can pick one up from the runner, so always sign for "auto".
   AWS_REGION: auto
-  # Match the production Postgres minor release in a pinned Supabase image.
-  RESTORE_IMAGE: supabase/postgres:17.12.0.006@sha256:1fe65f6411963e7aee04b9bbf4dbec784879cf179e447ca54b040454bb01e6a7
+  # The dump says which database it holds: "postgres" is Supabase and "lapyme"
+  # is PlanetScale. Old Supabase copies stay for up to 12 months.
+  POSTGRES_IMAGE: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+  SUPABASE_IMAGE: supabase/postgres:17.12.0.006@sha256:1fe65f6411963e7aee04b9bbf4dbec784879cf179e447ca54b040454bb01e6a7
 
 jobs:
   restore:
@@ -63,7 +65,7 @@ jobs:
               print(f"::add-mask::{parsed.hostname}")
           PY
 
-      - name: Download and verify a daily backup
+      - name: Download and verify a backup
         env:
           REQUESTED_BACKUP_KEY: ${{ inputs.backup_key }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -74,10 +76,16 @@ jobs:
           set -euo pipefail
 
           backup_key="$REQUESTED_BACKUP_KEY"
+          backup_prefix="$DAILY_BACKUP_PREFIX"
           if [ -n "$backup_key" ]; then
-            if [[ ! "$backup_key" =~ ^backup_[0-9]{8}T[0-9]{6}Z\.dump$ ]]; then
-              echo "::error::Expected a daily backup filename such as backup_YYYYMMDDTHHMMSSZ.dump."
+            if [[ ! "$backup_key" =~ ^(db/(daily|monthly|rehearsal)/)?backup_[0-9]{8}T[0-9]{6}Z\.dump$ ]]; then
+              echo "::error::Expected a backup in db/daily, db/monthly or db/rehearsal, such as db/monthly/backup_YYYYMMDDTHHMMSSZ.dump."
               exit 1
+            fi
+            # A filename alone is a daily backup.
+            if [[ "$backup_key" == */* ]]; then
+              backup_prefix="${backup_key%/*}"
+              backup_key="${backup_key##*/}"
             fi
           else
             mapfile -t dump_keys < <(
@@ -109,12 +117,12 @@ jobs:
           checksum_path="${RUNNER_TEMP}/backup.dump.sha256"
 
           aws s3 cp \
-            "s3://${R2_BUCKET}/${DAILY_BACKUP_PREFIX}/${backup_key}" \
+            "s3://${R2_BUCKET}/${backup_prefix}/${backup_key}" \
             "$backup_path" \
             --endpoint-url "$R2_ENDPOINT" \
             --only-show-errors
           aws s3 cp \
-            "s3://${R2_BUCKET}/${DAILY_BACKUP_PREFIX}/${backup_key}.sha256" \
+            "s3://${R2_BUCKET}/${backup_prefix}/${backup_key}.sha256" \
             "$checksum_path" \
             --endpoint-url "$R2_ENDPOINT" \
             --only-show-errors
@@ -129,9 +137,9 @@ jobs:
           fi
 
           echo "RESTORE_BACKUP_PATH=$backup_path" >> "$GITHUB_ENV"
-          echo "Database backup checksum verified: $backup_key"
+          echo "Database backup checksum verified: ${backup_prefix}/${backup_key}"
 
-      - name: Restore into disposable Supabase Postgres
+      - name: Restore into a disposable database
         run: |
           set -euo pipefail
 
@@ -139,12 +147,38 @@ jobs:
           restore_password="restore-check-only"
           error_log="${RUNNER_TEMP}/pg-restore.stderr"
 
+          database="$(
+            docker run --rm \
+              --volume "${RESTORE_BACKUP_PATH}:/tmp/backup.dump:ro" \
+              "$POSTGRES_IMAGE" \
+              pg_restore --list /tmp/backup.dump 2>/dev/null |
+              sed -n 's/^; *dbname: //p'
+          )" || true
+          case "$database" in
+            postgres)
+              restore_image="$SUPABASE_IMAGE"
+              restore_user=supabase_admin
+              ;;
+            lapyme)
+              restore_image="$POSTGRES_IMAGE"
+              restore_user=postgres
+              ;;
+            *)
+              echo "::error::The backup cannot be read, or it holds neither the Supabase nor the PlanetScale database."
+              exit 1
+              ;;
+          esac
+          echo "Restoring the ${database} database."
+
+          # Docker gives a container 64 MB of shared memory. Parallel queries
+          # that check the foreign keys can need more.
           docker run \
             --detach \
+            --shm-size 1g \
             --name "$container_name" \
             --env POSTGRES_PASSWORD="$restore_password" \
             --env POSTGRES_DB=postgres \
-            "$RESTORE_IMAGE" >/dev/null
+            "$restore_image" >/dev/null
 
           ready=false
           for _ in $(seq 1 90); do
@@ -153,7 +187,7 @@ jobs:
               "$container_name" \
               pg_isready \
                 --host 127.0.0.1 \
-                --username supabase_admin \
+                --username "$restore_user" \
                 --dbname postgres >/dev/null 2>&1
             then
               ready=true
@@ -171,8 +205,8 @@ jobs:
             "$container_name" \
             createdb \
               --host 127.0.0.1 \
-              --username supabase_admin \
-              --owner supabase_admin \
+              --username "$restore_user" \
+              --owner "$restore_user" \
               --template template0 \
               restore_check >/dev/null 2>"${RUNNER_TEMP}/createdb.stderr"
           then
@@ -212,7 +246,7 @@ jobs:
               "$container_name" \
               psql \
                 --host 127.0.0.1 \
-                --username supabase_admin \
+                --username "$restore_user" \
                 --dbname postgres \
                 --set ON_ERROR_STOP=1 \
                 --set role="$role" \
@@ -228,7 +262,7 @@ jobs:
             "$container_name" \
             pg_restore \
               --host 127.0.0.1 \
-              --username supabase_admin \
+              --username "$restore_user" \
               --dbname restore_check \
               --no-owner \
               --no-privileges \
@@ -271,7 +305,7 @@ jobs:
             "$container_name" \
             psql \
               --host 127.0.0.1 \
-              --username supabase_admin \
+              --username "$restore_user" \
               --dbname restore_check \
               --set ON_ERROR_STOP=1 \
               --command "
