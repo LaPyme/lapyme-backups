@@ -1,69 +1,51 @@
 # La Pyme Backups
 
-This public repository runs off-platform disaster-recovery backups for the La
-Pyme production database and its files in Amazon S3. Backup data and production
+This public repository backs up La Pyme's files from Amazon S3 to Cloudflare R2,
+outside the production platform. It also checks and restores the backups of the
+production database, which a private repository makes. Backup data and production
 configuration never belong in the repository or public workflow logs.
-
-Supabase Point-in-Time Recovery (PITR) is the primary short-window recovery
-system. Supabase does not run a separate Daily Backups product while PITR is
-enabled. These workflows provide an independent copy, longer database history,
-and a portable restore path outside the Supabase control plane.
 
 ## Current strategy
 
 | Data | Frequency | Destination | Retention/behavior |
 | --- | --- | --- | --- |
-| PostgreSQL | Daily at 03:00 Argentina | R2 `db/daily/` | Latest 35 dumps |
-| PostgreSQL rehearsal | Manual run with `rehearsal` | R2 `db/rehearsal/` | No retention |
-| PostgreSQL monthly archive | First successful daily run each UTC month | R2 `db/monthly/` | Latest 12 dumps |
-| Files in S3 | Daily after the database backup | R2 `storage/v1/` | Incremental, content-addressed, non-deleting |
+| PostgreSQL | Daily, by the private repository | R2 `db/daily/` | Latest 35 dumps |
+| PostgreSQL rehearsal | Manual, by the private repository | R2 `db/rehearsal/` | No retention |
+| PostgreSQL monthly archive | First complete copy of each UTC month, by the private repository | R2 `db/monthly/` | Latest 12 dumps |
+| Files in S3 | Daily at 04:30 Argentina | R2 `storage/v1/` | Incremental, content-addressed, non-deleting |
 | Database freshness check | Daily at 05:00 Argentina | Reads the list of R2 `db/daily/` | Slack alert when there is no good copy from today |
 | Database restore check | Monthly | Disposable Postgres container | Full restore plus structural validation |
 
-The previous `db/4h/` prefix is intentionally not read or deleted by the new
-workflows. Remove it only after the new daily backup, monthly archive, and
-restore check have all succeeded and an operator has explicitly approved that
-cleanup.
+The workflows do not read or delete the old `db/4h/` prefix. Remove it only after
+an operator has explicitly approved that cleanup.
 
-## Two databases
+## Database backups
 
-The database moves from Supabase to PlanetScale. A private repository backs up
-PlanetScale, from our own server, into the same R2 folders, with the same names,
-checksums and retention:
+The production database is in PlanetScale. A private repository backs it up from
+our own server and expires old copies. This repository only reads them, so both
+must agree on the folders, the names and the checksum file:
 
 - `backup_YYYYMMDDTHHMMSSZ.dump`, a custom-format dump. The time is UTC, at the
   start of the dump.
 - `backup_YYYYMMDDTHHMMSSZ.dump.sha256`, the output of `sha256sum`. It is
   uploaded last, so a dump without it is incomplete.
 
-The repository variable `SUPABASE_DATABASE_BACKUP` turns off the scheduled
-Supabase backup when it is `false`. **Not set means on.** A manual run always
-works. Both backups must not stay on after the switch: they would share the 35
-daily copies.
-
-A dump holds the name of its database, and the restore check reads it: `postgres`
-is Supabase and `lapyme` is PlanetScale. Supabase copies stay in `db/monthly/`
-for up to 12 months and must still restore.
+Until December 2026 the database was in Supabase, and this repository backed it
+up into the same folders. A dump holds the name of its database, and the restore
+check reads it: `postgres` is Supabase and `lapyme` is PlanetScale. The Supabase
+copies that remain must still restore.
 
 ## Workflows
 
-- `.github/workflows/main.yml` creates the daily logical PostgreSQL dump,
-  validates the custom archive, uploads it to R2 with up to four attempts per
-  file, preserves the first successful dump of each month, and applies
-  count-based retention. Its `keepalive` job
-  re-enables every scheduled workflow every day, also when the database backup
-  is off: GitHub disables schedules
-  in a public repository after 60 days without commits, which stopped every
-  backup between 2026-09-19 and 2026-10-24. Set `skip_retention` when manually
-  creating a backup for a restore test without expiring any existing copies. Set
-  `rehearsal` to save it in `db/rehearsal/`, without the monthly copy or the
-  retention.
+- `.github/workflows/main.yml` re-enables every scheduled workflow every day,
+  including itself: GitHub disables schedules in a public repository after 60 days
+  without commits, which stopped every backup between 2026-09-19 and 2026-10-24.
 - `.github/workflows/freshness.yml` fails when the newest file in `db/daily/` is
   more than 6 hours old by the time in its name, is smaller than half of the
   previous one, or has no checksum. Its `alert` job posts once to the Slack alerts
-  channel. It watches the backups of both databases. A manual run accepts a file
-  of up to 26 hours, or of the `max_age_hours` that you give it, so it can run at
-  any hour without a false alert.
+  channel. A manual run accepts a file of up to 26 hours, or of the
+  `max_age_hours` that you give it, so it can run at any hour without a false
+  alert.
 - `.github/workflows/storage.yml` incrementally backs up the `documents`,
   `imports`, `import-uploads`, `public_assets`, and `agip-padron-archives`
   buckets from S3. See [File source](#file-source). Source listings use the S3
@@ -92,9 +74,8 @@ the protected `main` branch, and store all production values as environment
 secrets. Never commit real endpoints, project references, bucket names, access
 keys, database URLs, or example values copied from production.
 
-Database and R2 secrets:
+R2 secrets:
 
-- `BACKUP_DATABASE_URL`
 - `R2_ACCESS_KEY_ID`
 - `R2_SECRET_ACCESS_KEY`
 - `R2_ENDPOINT`
@@ -117,22 +98,12 @@ The workflow stops when any of these secrets is missing, so add them before you
 merge a change that needs a new one.
 
 Scope the R2 credentials to this backup bucket only. The workflows need object
-list, read, write, and delete access because they compare incremental state,
-perform restore checks, and expire database archives.
+list, read and write access because they compare incremental state and perform
+restore checks. They delete nothing.
 
-## Database connection
-
-Use a dedicated backup connection string from Supabase:
-
-- Prefer the Session pooler connection string on port `5432`.
-- Do not use the application's transaction pooler connection.
-- Do not use the direct connection string if the GitHub runner cannot use IPv6.
-
-The dump uses PostgreSQL's custom format with compression and excludes the
-reconstructible `public.iibb_padron_rates` table data. Compression reduces the
-R2 object size but happens after database egress. Update both pinned Postgres
-image digests deliberately whenever the production Supabase Postgres build is
-upgraded.
+Update both pinned Postgres images in `restore-check.yml` deliberately: the
+Postgres one when PlanetScale moves to a newer release, and the Supabase one only
+if an old copy stops restoring.
 
 ## File source
 
@@ -194,7 +165,7 @@ Recommended rules:
 | `db/monthly/` | 330 days |
 | `storage/v1/` | 365 days |
 
-The database workflow retains slightly longer than each minimum lock, allowing
+The private database backup retains slightly longer than each minimum lock, allowing
 the oldest object to become deletable before count-based cleanup runs. Bucket
 locks take precedence over deletion requests.
 
@@ -206,8 +177,8 @@ locks take precedence over deletion requests.
 - Third-party Actions and container images are pinned by immutable digests or
   commit SHAs.
 - The rclone binary is version-pinned and SHA-256-verified before execution.
-- Derived database and endpoint hostnames are explicitly masked.
-- Raw `pg_dump`, `pg_restore`, and rclone errors are suppressed because they can
+- Derived endpoint hostnames are explicitly masked.
+- Raw `pg_restore` and rclone errors are suppressed because they can
   contain production identifiers or customer object paths.
 - Protect `main` with required pull-request review and do not allow unreviewed
   workflow changes to reach the environment secrets.
@@ -216,11 +187,9 @@ locks take precedence over deletion requests.
 
 After configuring the new secrets and R2 locks:
 
-1. Run **Database Backup** manually and verify a new object under `db/daily/`.
-2. Run **Storage Backup** manually and require a `Storage backup verified` line
+1. Run **Storage Backup** manually and require a `Storage backup verified` line
    for each of the five buckets. The first run transfers the existing
    objects; later runs reuse unchanged content without publishing inventory
    metrics.
-3. Run **Database Restore Check** manually and require the full restore to pass.
-4. Confirm the next scheduled daily runs succeed before considering cleanup of
-   legacy `db/4h/` objects.
+2. Run **Database Restore Check** manually and require the full restore to pass.
+3. Confirm the next scheduled daily runs succeed.

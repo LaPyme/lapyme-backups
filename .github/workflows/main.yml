@@ -1,45 +1,24 @@
-name: Database Backup
+name: Keep Schedules Enabled
 
 on:
   schedule:
     # 03:00 Argentina (UTC-3), once per day.
     - cron: "0 6 * * *"
   workflow_dispatch:
-    inputs:
-      skip_retention:
-        description: Create a backup without expiring older copies
-        type: boolean
-        default: false
-      rehearsal:
-        description: Save in db/rehearsal, without the monthly copy or the retention
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: database-backup
+  group: keep-schedules-enabled
   cancel-in-progress: false
-
-env:
-  DAILY_BACKUP_PREFIX: db/daily
-  MONTHLY_BACKUP_PREFIX: db/monthly
-  REHEARSAL_BACKUP_PREFIX: db/rehearsal
-  DAILY_RETAIN_COUNT: "35"
-  MONTHLY_RETAIN_COUNT: "12"
-  # R2 rejects AWS region names such as us-west-2. Without an explicit region,
-  # the AWS CLI can pick one up from the runner, so always sign for "auto".
-  AWS_REGION: auto
-  # Pin the pg_dump client to the production Postgres minor release.
-  POSTGRES_IMAGE: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
 
 jobs:
   keepalive:
     # GitHub disables schedules in a public repository after 60 days without
     # commits, which silently stopped every backup in September 2026. Each
-    # daily run re-enables every schedule, also when the backup below is off. This job holds no production
-    # secrets, so it alone gets write access to Actions.
+    # daily run re-enables every schedule, including its own. This job holds no
+    # production secrets, so it alone gets write access to Actions.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -57,218 +36,3 @@ jobs:
               "repos/${GITHUB_REPOSITORY}/actions/workflows/${workflow}/enable"
           done
           echo "Backup schedules are enabled."
-
-  backup:
-    # LaPyme/lapyme backs up PlanetScale. SUPABASE_DATABASE_BACKUP=false stops
-    # this one after the switch. Not set means on. A manual run always works.
-    if: ${{ github.event_name == 'workflow_dispatch' || vars.SUPABASE_DATABASE_BACKUP != 'false' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    environment: production-backups
-
-    steps:
-      - name: Validate backup configuration
-        env:
-          BACKUP_DATABASE_URL: ${{ secrets.BACKUP_DATABASE_URL }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-        run: |
-          set -euo pipefail
-
-          for var in \
-            BACKUP_DATABASE_URL \
-            AWS_ACCESS_KEY_ID \
-            AWS_SECRET_ACCESS_KEY \
-            R2_ENDPOINT \
-            R2_BUCKET
-          do
-            if [ -z "${!var:-}" ]; then
-              echo "::error::Missing required secret: $var"
-              exit 1
-            fi
-          done
-
-          # GitHub masks complete secrets. Mask derived URL fields too so a
-          # connection error cannot reveal the production host or username.
-          python3 - <<'PY'
-          import os
-          from urllib.parse import urlsplit
-
-          for variable in ("BACKUP_DATABASE_URL", "R2_ENDPOINT"):
-              parsed = urlsplit(os.environ[variable])
-              for value in (parsed.hostname, parsed.username):
-                  if value:
-                      print(f"::add-mask::{value}")
-          PY
-
-      - name: Create and validate logical backup
-        env:
-          BACKUP_DATABASE_URL: ${{ secrets.BACKUP_DATABASE_URL }}
-        run: |
-          set -euo pipefail
-
-          TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
-          BACKUP_FILE="backup_${TIMESTAMP}.dump"
-          CHECKSUM_FILE="${BACKUP_FILE}.sha256"
-          ERROR_LOG="${RUNNER_TEMP}/pg-dump.stderr"
-
-          if ! docker run --rm \
-            -e BACKUP_DATABASE_URL \
-            -e BACKUP_FILE="$BACKUP_FILE" \
-            -v "$PWD:/workspace" \
-            -w /workspace \
-            "$POSTGRES_IMAGE" \
-            sh -ceu '
-              pg_dump \
-                --dbname "$BACKUP_DATABASE_URL" \
-                --format=custom \
-                --compress=9 \
-                --exclude-table-data=public.iibb_padron_rates \
-                --file "$BACKUP_FILE"
-
-              # Fail here if the custom dump is unreadable or empty/corrupt.
-              pg_restore --list "$BACKUP_FILE" >/dev/null
-            ' 2>"$ERROR_LOG"
-          then
-            echo "::error::Database backup failed; details were suppressed to keep the public workflow log private."
-            exit 1
-          fi
-
-          sha256sum "$BACKUP_FILE" > "$CHECKSUM_FILE"
-          echo "Database archive creation and local validation succeeded."
-
-          echo "BACKUP_FILE=$BACKUP_FILE" >> "$GITHUB_ENV"
-          echo "CHECKSUM_FILE=$CHECKSUM_FILE" >> "$GITHUB_ENV"
-
-      - name: Upload daily and monthly backup artifacts to R2
-        env:
-          REHEARSAL: ${{ inputs.rehearsal }}
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-        run: |
-          set -euo pipefail
-
-          # R2 sometimes rejects a finished multipart upload (InvalidPart), which
-          # the AWS CLI does not retry. The dump is still on disk, so upload it
-          # again. Retry each file alone: bucket locks refuse to overwrite one
-          # that is already stored.
-          upload_file() {
-            local file="$1"
-            local prefix="$2"
-            local max_attempts=4
-            local attempt
-
-            for ((attempt = 1; attempt <= max_attempts; attempt++)); do
-              if aws s3 cp \
-                "$file" \
-                "s3://${R2_BUCKET}/${prefix}/${file}" \
-                --endpoint-url "$R2_ENDPOINT" \
-                --only-show-errors
-              then
-                return 0
-              fi
-
-              if ((attempt < max_attempts)); then
-                echo "::warning::Upload attempt ${attempt} of ${max_attempts} failed for ${prefix}/${file}; retrying."
-                sleep $((attempt * 30))
-              fi
-            done
-
-            echo "::error::Upload failed after ${max_attempts} attempts for ${prefix}/${file}."
-            return 1
-          }
-
-          upload_artifacts() {
-            local prefix="$1"
-
-            upload_file "$BACKUP_FILE" "$prefix"
-            upload_file "$CHECKSUM_FILE" "$prefix"
-          }
-
-          if [ "$REHEARSAL" = "true" ]; then
-            upload_artifacts "$REHEARSAL_BACKUP_PREFIX"
-            echo "Rehearsal database backup uploaded: $BACKUP_FILE"
-            exit 0
-          fi
-
-          upload_artifacts "$DAILY_BACKUP_PREFIX"
-          echo "Daily database backup uploaded: $BACKUP_FILE"
-
-          # Preserve the first successful backup in each UTC month. Checking
-          # every day tolerates a delayed, failed, or partially uploaded run.
-          CURRENT_MONTH="$(date -u +%Y%m)"
-          if ! aws s3 ls \
-            "s3://${R2_BUCKET}/${MONTHLY_BACKUP_PREFIX}/" \
-            --endpoint-url "$R2_ENDPOINT" |
-            awk -v month="$CURRENT_MONTH" '
-              $4 ~ ("^backup_" month "[0-9]{2}T[0-9]{6}Z\\.dump$") {
-                dumps[$4] = 1
-              }
-              $4 ~ ("^backup_" month "[0-9]{2}T[0-9]{6}Z\\.dump\\.sha256$") {
-                checksums[substr($4, 1, length($4) - 7)] = 1
-              }
-              END {
-                for (dump in dumps) {
-                  if (checksums[dump]) {
-                    exit 0
-                  }
-                }
-                exit 1
-              }
-            '
-          then
-            upload_artifacts "$MONTHLY_BACKUP_PREFIX"
-          fi
-
-      - name: Apply database backup retention
-        if: ${{ github.event_name != 'workflow_dispatch' || (!inputs.skip_retention && !inputs.rehearsal) }}
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
-          R2_BUCKET: ${{ secrets.R2_BUCKET }}
-        run: |
-          set -euo pipefail
-
-          retain_newest() {
-            local prefix="$1"
-            local retain_count="$2"
-            local -a dump_keys
-
-            mapfile -t dump_keys < <(
-              aws s3 ls "s3://${R2_BUCKET}/${prefix}/" \
-                --endpoint-url "$R2_ENDPOINT" |
-                awk '$4 ~ /\.dump$/ {print $4}' |
-                sort
-            )
-
-            local total_backups="${#dump_keys[@]}"
-            if [ "$total_backups" -le "$retain_count" ]; then
-              echo "Retention is satisfied for ${prefix}."
-              return
-            fi
-
-            local delete_count=$((total_backups - retain_count))
-            local key
-            for ((i = 0; i < delete_count; i++)); do
-              key="${dump_keys[$i]}"
-              aws s3 rm \
-                "s3://${R2_BUCKET}/${prefix}/${key}" \
-                --endpoint-url "$R2_ENDPOINT" \
-                --only-show-errors
-
-              aws s3 rm \
-                "s3://${R2_BUCKET}/${prefix}/${key}.sha256" \
-                --endpoint-url "$R2_ENDPOINT" \
-                --only-show-errors || true
-            done
-
-            echo "Expired backup retention was applied to ${prefix}."
-          }
-
-          retain_newest "$DAILY_BACKUP_PREFIX" "$DAILY_RETAIN_COUNT"
-          retain_newest "$MONTHLY_BACKUP_PREFIX" "$MONTHLY_RETAIN_COUNT"
