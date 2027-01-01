@@ -67,6 +67,24 @@ copies that remain must still restore.
 - `.github/workflows/ci.yml` runs public, secret-free tests for pull requests and
   changes to `main`. They restore a dump of each database, so they need Docker.
 
+## Run it from a private repository
+
+The logs of a public repository are public. To keep them private, call the three
+production workflows from a private repository of the same organization, with its
+own schedules and its own `production-backups` environment:
+
+```yaml
+jobs:
+  backup:
+    uses: LaPyme/lapyme-backups/.github/workflows/storage.yml@main
+    secrets: inherit
+```
+
+The run, its logs, its secrets and its GitHub Actions minutes then belong to the
+private repository, and the code stays here. `freshness.yml` takes
+`max_age_hours` and `restore-check.yml` takes `backup_key`. An empty value means
+the same as in a scheduled run.
+
 ## Required GitHub environment and secrets
 
 Create a GitHub Actions environment named `production-backups`, restrict it to

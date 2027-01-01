@@ -5,6 +5,8 @@ on:
     # Run after the daily database backup.
     - cron: "30 7 * * *"
   workflow_dispatch:
+  # A private repository can run this backup, so its logs are private too.
+  workflow_call:
 
 permissions:
   contents: read
@@ -29,6 +31,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # When another repository calls this workflow, the default is that
+          # repository, which does not have the scripts.
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
 
       - name: Validate and mask backup configuration
         env:
