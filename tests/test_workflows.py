@@ -68,7 +68,10 @@ class ReusableWorkflowTest(unittest.TestCase):
         for path in self.production_workflows():
             with self.subTest(workflow=path.name):
                 triggers = path.read_text(encoding="utf-8").split("\npermissions:\n", 1)[0]
-                self.assertRegex(triggers, r"(?m)^  workflow_call:$")
+                manual, called = triggers.split("\n  workflow_call:\n", 1)
+                # GitHub rejects a call with an input that is not declared.
+                inputs = r"(?m)^      (\w+):$"
+                self.assertEqual(re.findall(inputs, called), re.findall(inputs, manual))
 
     def test_checkout_reads_this_repository_and_not_the_caller(self) -> None:
         for path in self.production_workflows():

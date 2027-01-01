@@ -190,7 +190,7 @@ locks take precedence over deletion requests.
 ## Public repository safety
 
 - Backup workflows run only on schedules or explicit manual dispatches, never
-  on pull requests.
+  on pull requests. A repository that calls them must keep the same rule.
 - Pull-request CI receives no production secrets.
 - Third-party Actions and container images are pinned by immutable digests or
   commit SHAs.
