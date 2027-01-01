@@ -54,6 +54,34 @@ class KeepaliveTest(unittest.TestCase):
         self.assertEqual(sorted(match.group(1).split()), sorted(scheduled))
 
 
+class ReusableWorkflowTest(unittest.TestCase):
+    def production_workflows(self) -> list[pathlib.Path]:
+        paths = [
+            path
+            for path in sorted(WORKFLOWS.glob("*.yml"))
+            if "environment: production-backups" in path.read_text(encoding="utf-8")
+        ]
+        self.assertEqual(len(paths), 3)
+        return paths
+
+    def test_a_private_repository_can_call_every_production_workflow(self) -> None:
+        for path in self.production_workflows():
+            with self.subTest(workflow=path.name):
+                triggers = path.read_text(encoding="utf-8").split("\npermissions:\n", 1)[0]
+                manual, called = triggers.split("\n  workflow_call:\n", 1)
+                # GitHub rejects a call with an input that is not declared.
+                inputs = r"(?m)^      (\w+):$"
+                self.assertEqual(re.findall(inputs, called), re.findall(inputs, manual))
+
+    def test_checkout_reads_this_repository_and_not_the_caller(self) -> None:
+        for path in self.production_workflows():
+            workflow = path.read_text(encoding="utf-8")
+            for step in re.findall(r"uses: actions/checkout@.*\n((?: {8}.*\n)*)", workflow):
+                with self.subTest(workflow=path.name):
+                    self.assertIn("repository: ${{ job.workflow_repository }}\n", step)
+                    self.assertIn("ref: ${{ job.workflow_sha }}\n", step)
+
+
 FRESHNESS_STEP = "Check the newest daily backup"
 
 

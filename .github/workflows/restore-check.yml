@@ -10,6 +10,13 @@ on:
         description: Backup to restore, such as db/monthly/backup_YYYYMMDDTHHMMSSZ.dump (defaults to the newest daily one)
         type: string
         required: false
+  # A private repository can run this check, so its logs are private too.
+  workflow_call:
+    inputs:
+      backup_key:
+        description: Backup to restore (the newest daily one when empty)
+        type: string
+        required: false
 
 permissions:
   contents: read

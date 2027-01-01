@@ -12,6 +12,13 @@ on:
         # A manual run can start at any hour, so it accepts the backup of the
         # last day. The scheduled run requires the one from two hours before.
         default: "26"
+  # A private repository can run this check, so its logs are private too.
+  workflow_call:
+    inputs:
+      max_age_hours:
+        description: Fail when the newest daily backup is older than this many hours (6 when empty)
+        type: string
+        required: false
 
 permissions:
   contents: read
