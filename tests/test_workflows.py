@@ -39,19 +39,12 @@ def step_script(workflow: str, step: str) -> str:
     return textwrap.dedent(body.split("        run: |\n", 1)[1])
 
 
-class KeepaliveTest(unittest.TestCase):
-    def test_keepalive_always_runs_and_covers_every_schedule(self) -> None:
-        workflow = (WORKFLOWS / "main.yml").read_text(encoding="utf-8")
-        keepalive = workflow.split("\n  keepalive:\n", 1)[1]
-        self.assertNotRegex(keepalive, r"(?m)^    (if|needs):")
-        match = re.search(r"for workflow in (.+); do", keepalive)
-        assert match is not None
-        scheduled = [
-            path.name
-            for path in WORKFLOWS.glob("*.yml")
-            if "\n  schedule:\n" in path.read_text(encoding="utf-8")
-        ]
-        self.assertEqual(sorted(match.group(1).split()), sorted(scheduled))
+class ScheduleTest(unittest.TestCase):
+    def test_no_workflow_runs_on_a_schedule_here(self) -> None:
+        # The logs of this repository are public. The private caller has the schedules.
+        for path in sorted(WORKFLOWS.glob("*.yml")):
+            with self.subTest(workflow=path.name):
+                self.assertNotRegex(path.read_text(encoding="utf-8"), r"(?m)^  schedule:")
 
 
 class ReusableWorkflowTest(unittest.TestCase):
@@ -157,7 +150,7 @@ class FreshnessTest(unittest.TestCase):
             with self.subTest(max_age=max_age):
                 self.assert_fails("whole number of hours", (2, 1000, True), max_age=max_age)
 
-    def test_the_scheduled_run_keeps_the_six_hour_limit(self) -> None:
+    def test_a_run_without_an_age_keeps_the_six_hour_limit(self) -> None:
         workflow = (WORKFLOWS / "freshness.yml").read_text(encoding="utf-8")
         self.assertIn("  MAX_AGE_HOURS: ${{ inputs.max_age_hours || '6' }}\n", workflow)
 

@@ -1,9 +1,6 @@
 name: Storage Backup
 
 on:
-  schedule:
-    # Run after the daily database backup.
-    - cron: "30 7 * * *"
   workflow_dispatch:
   # A private repository can run this backup, so its logs are private too.
   workflow_call:
