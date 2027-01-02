@@ -72,6 +72,12 @@ jobs:
               print(f"::add-mask::{parsed.hostname}")
           PY
 
+      # The runners of private repositories have a smaller disk, which the
+      # restored database fills. Nothing here uses these tools.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup /usr/share/swift
+
       - name: Download and verify a backup
         env:
           REQUESTED_BACKUP_KEY: ${{ inputs.backup_key }}
@@ -183,6 +189,7 @@ jobs:
             --detach \
             --shm-size 1g \
             --name "$container_name" \
+            --volume "${RESTORE_BACKUP_PATH}:/tmp/backup.dump:ro" \
             --env POSTGRES_PASSWORD="$restore_password" \
             --env POSTGRES_DB=postgres \
             "$restore_image" >/dev/null
@@ -220,8 +227,6 @@ jobs:
             echo "::error::Could not create the clean restore target database."
             exit 1
           fi
-
-          docker cp "$RESTORE_BACKUP_PATH" "${container_name}:/tmp/backup.dump"
 
           # Roles are cluster-wide, so pg_dump never includes them. Policies
           # granted to production-only roles (e.g. support_storage_readonly)
@@ -333,3 +338,4 @@ jobs:
           fi
 
           echo "Full database restore and structural validation succeeded."
+          echo "Free disk after the restore: $(df -BG --output=avail / | tail -n 1 | tr -d ' ')."
