@@ -1,9 +1,6 @@
 name: Database Restore Check
 
 on:
-  schedule:
-    # Exercise a real restore monthly, after the first monthly archive exists.
-    - cron: "0 9 8 * *"
   workflow_dispatch:
     inputs:
       backup_key:

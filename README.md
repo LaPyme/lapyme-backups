@@ -1,9 +1,11 @@
 # La Pyme Backups
 
-This public repository backs up La Pyme's files from Amazon S3 to Cloudflare R2,
-outside the production platform. It also checks and restores the backups of the
-production database, which a private repository makes. Backup data and production
-configuration never belong in the repository or public workflow logs.
+This public repository has the code that backs up La Pyme's files from Amazon S3
+to Cloudflare R2, outside the production platform. It also checks and restores
+the backups of the production database, which a private repository makes. Another
+private repository runs these workflows on a schedule, so the logs are private.
+Backup data and production configuration never belong in the repository or public
+workflow logs.
 
 ## Current strategy
 
@@ -37,9 +39,10 @@ copies that remain must still restore.
 
 ## Workflows
 
-- `.github/workflows/main.yml` re-enables every scheduled workflow every day,
-  including itself: GitHub disables schedules in a public repository after 60 days
-  without commits, which stopped every backup between 2026-09-19 and 2026-10-24.
+None of them has a schedule here: the private repository that calls them has the
+schedules. GitHub also disables schedules in a public repository after 60 days
+without commits, which stopped every backup between 2026-09-19 and 2026-10-24.
+
 - `.github/workflows/freshness.yml` fails when the newest file in `db/daily/` is
   more than 6 hours old by the time in its name, is smaller than half of the
   previous one, or has no checksum. Its `alert` job posts once to the Slack alerts
@@ -87,9 +90,9 @@ the same as in a scheduled run.
 
 ## Required GitHub environment and secrets
 
-Create a GitHub Actions environment named `production-backups`, restrict it to
-the protected `main` branch, and store all production values as environment
-secrets. Never commit real endpoints, project references, bucket names, access
+In the private repository, create a GitHub Actions environment named
+`production-backups`, restrict it to the `main` branch, and store all production
+values as environment secrets. Never commit real endpoints, project references, bucket names, access
 keys, database URLs, or example values copied from production.
 
 R2 secrets:
@@ -189,8 +192,8 @@ locks take precedence over deletion requests.
 
 ## Public repository safety
 
-- Backup workflows run only on schedules or explicit manual dispatches, never
-  on pull requests. A repository that calls them must keep the same rule.
+- Backup workflows never run on pull requests, and here they have no schedule. A
+  repository that calls them may use only schedules and manual dispatches.
 - Pull-request CI receives no production secrets.
 - Third-party Actions and container images are pinned by immutable digests or
   commit SHAs.
@@ -203,7 +206,7 @@ locks take precedence over deletion requests.
 
 ## Operational checks
 
-After configuring the new secrets and R2 locks:
+After configuring the new secrets and R2 locks, in the private repository:
 
 1. Run **Storage Backup** manually and require a `Storage backup verified` line
    for each of the five buckets. The first run transfers the existing
